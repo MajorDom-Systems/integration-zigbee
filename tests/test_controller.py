@@ -1,6 +1,7 @@
 """Unit tests driving ZigBeeController directly against the in-memory zigpy stub."""
 
 import asyncio
+import functools
 import json
 import threading
 import time
@@ -1071,3 +1072,24 @@ async def test_a_network_is_only_replaced_never_amended(zigbee):
     source = ImportSource.of(json.dumps(_backup().as_dict(), default=str).encode())
     report = await controller.import_data(source, [_NETWORK_PART, ImportPart("device", "Lamp")], ImportMode.AMEND)
     assert not report.applied and set(report.skipped) == {_NETWORK_PART, ImportPart("device", "Lamp")}
+
+async def test_after_a_factory_reset_the_coordinator_forms_a_new_network_once(zigpy_apps, monkeypatch):
+    # an EZSP stick keeps its network in its flash: the Hub before the reset held its key
+    calls: list[str] = []
+
+    async def record(app, name: str, *args, **kwargs):
+        calls.append(name)
+
+    for name in ("connect", "reset_network_info", "disconnect"):
+        monkeypatch.setattr(conftest._MockZigpyApp, name, functools.partialmethod(record, name))
+    monkeypatch.setattr(conftest._MockZigpyApp, "startup", lambda app, *, auto_form=False: record(app, "startup"))
+    controller = ZigBeeController(replace(build_test_platform(), factory_reset=True))
+    controller.output = RecordingControllerOutput()
+    controller.peripherals = Peripherals({"zigbee": conftest.RADIO})
+
+    await controller.start()
+    await controller.stop()
+    await controller.start()  # restarts keep the network it formed
+    await controller.stop()
+
+    assert calls == ["connect", "reset_network_info", "disconnect", "startup", "startup"]

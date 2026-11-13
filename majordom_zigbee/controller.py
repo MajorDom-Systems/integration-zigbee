@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Any, ClassVar, cast, override
 from uuid import UUID
 
+import zigpy.backups
 import zigpy.endpoint
 import zigpy.zcl
 from majordom_integration_sdk import STABLE_RUN, AbstractController, Endpoint, IntegrationError, Need, Platform
@@ -263,6 +264,17 @@ def _check_zcl_failures(
         log.error(f"{log_prefix} ZCL failures:\n\t{details}")
 
 
+def _read_backup(backup: bytes) -> zigpy.backups.NetworkBackup:
+    """A coordinator's backup, Z2M's (open coordinator format) or ZHA's (zigpy's); ValueError for anything else."""
+    try:
+        obj = json.loads(backup)
+        if obj.get("metadata", {}).get("format") == "zigpy/open-coordinator-backup":
+            return zigpy.backups.NetworkBackup.from_open_coordinator_json(obj)
+        return zigpy.backups.NetworkBackup.from_dict(obj)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Not a Zigbee coordinator backup: {error!r}") from None
+
+
 class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeController.Settings", ZBDeviceState]):
     """Bridges the Hub to Zigbee devices through a USB coordinator radio via zigpy.
 
@@ -368,6 +380,17 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             return False
         await self._application.set_tx_power(tx_power)
         return True
+
+    async def restore_network(self, backup: bytes):
+        """Take over another coordinator's network from its ZHA or Z2M backup: its keys, PAN IDs and frame counters
+        (zigpy moves them ahead) onto this radio, which starts afresh on it."""
+        network = _read_backup(backup)
+        async with self._radio_lock:
+            assert self._application is not None, "started"
+            log.info(f"[RESTORE] taking over the network 0x{int(network.network_info.pan_id):04X}")
+            await self._application.backups.restore_backup(network)
+            await self._close()
+            await self._open()
 
     async def _open(self):
         """Starts zigpy on the bound radio and takes over the devices on its network."""

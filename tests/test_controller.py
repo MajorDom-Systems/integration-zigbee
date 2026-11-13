@@ -1,6 +1,7 @@
 """Unit tests driving ZigBeeController directly against the in-memory zigpy stub."""
 
 import asyncio
+import json
 import threading
 import time
 from dataclasses import replace
@@ -13,6 +14,7 @@ import pytest
 import pytest_asyncio
 import zhaquirks
 import zigpy.application
+import zigpy.backups
 import zigpy.device
 import zigpy.state as app_state
 import zigpy.types as t
@@ -949,3 +951,59 @@ async def test_the_quirks_load_off_the_event_loop(zigpy_apps, monkeypatch):
 def test_the_package_exports_its_controller_and_usb_driver():
     driver, controller = majordom_zigbee.peripherals(build_test_platform())
     assert isinstance(driver, ZigpyDriver) and isinstance(controller, ZigBeeController)
+
+
+def _backup() -> zigpy.backups.NetworkBackup:
+    """Another coordinator's network: what ZHA downloads and Z2M keeps (coordinator_backup.json)."""
+    return zigpy.backups.NetworkBackup(
+        network_info=app_state.NetworkInfo(
+            extended_pan_id=t.ExtendedPanId.convert("11:22:33:44:55:66:77:88"),
+            pan_id=t.PanId(0x4321),
+            nwk_update_id=t.uint8_t(0),
+            nwk_manager_id=t.NWK(0x0000),
+            channel=t.uint8_t(15),
+            channel_mask=t.Channels(t.Channels.CHANNEL_15),
+            security_level=t.uint8_t(5),
+            network_key=app_state.Key(key=t.KeyData(range(16)), tx_counter=t.uint32_t(1234), seq=t.uint8_t(0)),
+            tc_link_key=app_state.Key(key=t.KeyData(b"ZigBeeAlliance09"), partner_ieee=conftest.NCP_IEEE),
+            key_table=[],
+            children=[],
+            nwk_addresses={},
+            stack_specific={},
+        ),
+        node_info=app_state.NodeInfo(
+            nwk=t.NWK(0x0000),
+            ieee=t.EUI64.convert("00:11:22:33:44:55:66:77"),
+            logical_type=zdo_t.LogicalType.Coordinator,
+        ),
+    )
+
+
+@pytest.mark.parametrize("as_", ["as_dict", "as_open_coordinator_json"], ids=["zha", "z2m"])
+async def test_a_network_is_taken_over_from_another_coordinator_s_backup(zigbee, zigpy_apps, monkeypatch, as_):
+    controller, _output, _repo, app = zigbee
+    written: list[app_state.NetworkInfo] = []
+
+    async def write_network_info(app, *, network_info, node_info):
+        written.append(network_info)
+
+    monkeypatch.setattr(conftest._MockZigpyApp, "write_network_info", write_network_info)
+    backup = _backup()
+
+    await controller.restore_network(json.dumps(getattr(backup, as_)(), default=str).encode())
+
+    [network] = written  # its devices go on working: same keys and PAN IDs, frame counters ahead of the old ones
+    assert (network.pan_id, network.extended_pan_id, network.network_key.key) == (
+        backup.network_info.pan_id,
+        backup.network_info.extended_pan_id,
+        backup.network_info.network_key.key,
+    )
+    assert network.network_key.tx_counter > backup.network_info.network_key.tx_counter
+    assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]  # started afresh on it
+
+
+@pytest.mark.parametrize("backup", [b"not json", b"{}", b'{"metadata": {"format": "zigpy/open-coordinator-backup"}}'])
+async def test_a_backup_that_isn_t_a_coordinator_s_is_refused(zigbee, backup):
+    controller, *_ = zigbee
+    with pytest.raises(ValueError):
+        await controller.restore_network(backup)

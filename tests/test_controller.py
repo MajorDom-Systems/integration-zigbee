@@ -27,7 +27,14 @@ from majordom_integration_sdk.runtime import PeripheralState, Pinned, Runtime, S
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.parameter import Parameter, ParameterDataType
 from majordom_integration_sdk.testing import RecordingControllerOutput, build_test_platform
-from zigpy.config import CONF_DEVICE, CONF_DEVICE_BAUDRATE, CONF_DEVICE_FLOW_CONTROL, CONF_DEVICE_PATH
+from zigpy.config import (
+    CONF_DEVICE,
+    CONF_DEVICE_BAUDRATE,
+    CONF_DEVICE_FLOW_CONTROL,
+    CONF_DEVICE_PATH,
+    CONF_NWK,
+    CONF_NWK_CHANNEL,
+)
 from zigpy.zcl.clusters.closures import DoorLock, WindowCovering
 from zigpy.zcl.clusters.general import LevelControl, OnOff
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
@@ -1093,3 +1100,87 @@ async def test_after_a_factory_reset_the_coordinator_forms_a_new_network_once(zi
     await controller.stop()
 
     assert calls == ["connect", "reset_network_info", "disconnect", "startup", "startup"]
+
+
+MULTIPAN = Endpoint("zigbee", "ezsp", "/dev/null", params={"multipan": True})  # one channel for Zigbee and Thread
+
+
+def _thread(channel: int) -> str:
+    return f"0e080000000000010000000300{channel:04x}0208dead00beef00cafe"
+
+
+async def _on_thread(zigpy_apps, monkeypatch, *, origin: str = "imported", link: Endpoint = MULTIPAN, device=False):
+    """Zigbee started on channel 15 next to the hub's Thread network on 20; the channels it moved to recorded."""
+    moves: list[int] = []
+
+    async def move(app, channel: int, **_):
+        moves.append(channel)
+
+    async def startup(app, *, auto_form: bool = False):
+        if device:
+            conftest._make_mock_zb_device(app)
+
+    adopted = AsyncMock()
+    monkeypatch.setattr(conftest._MockZigpyApp, "move_network_to_channel", move)
+    monkeypatch.setattr(conftest._MockZigpyApp, "startup", startup)
+    monkeypatch.setattr(zigpy.device.Device, "initialize", AsyncMock())
+    platform = replace(
+        build_test_platform(), thread_dataset=_thread(20), thread_origin=origin, adopt_thread_network=adopted
+    )
+    controller = ZigBeeController(platform)
+    controller.output = output = RecordingControllerOutput()
+    controller.peripherals = Peripherals({"zigbee": link})
+    await controller.start()
+    return controller, output, moves, adopted
+
+
+async def test_zigbee_forms_on_the_channel_of_an_imported_thread_network(zigpy_apps, monkeypatch):
+    controller, output, moves, _ = await _on_thread(zigpy_apps, monkeypatch)
+    try:
+        assert zigpy_apps[0].given_config[CONF_NWK][CONF_NWK_CHANNEL] == 20  # zigpy reads it when it forms
+        assert moves == [20]  # one formed already, with no devices yet, moves along
+        assert not output.errors
+    finally:
+        await controller.stop()
+
+
+@pytest.mark.parametrize(("origin", "link"), [("own", MULTIPAN), ("imported", conftest.RADIO)])
+async def test_zigbee_keeps_its_channel_beside_thread_that_follows_it_or_another_radio(
+    zigpy_apps, monkeypatch, origin, link
+):
+    controller, output, moves, _ = await _on_thread(zigpy_apps, monkeypatch, origin=origin, link=link)
+    try:
+        assert CONF_NWK_CHANNEL not in zigpy_apps[0].given_config[CONF_NWK]
+        assert (moves, output.errors) == ([], {})
+    finally:
+        await controller.stop()
+
+
+async def test_zigbee_with_devices_on_another_channel_asks_which_network_moves(zigpy_apps, monkeypatch):
+    controller, output, moves, _ = await _on_thread(zigpy_apps, monkeypatch, device=True)
+    try:
+        [error] = output.errors.values()
+        assert [action.id for action in error.actions] == ["move-thread", "move-zigbee"]
+        assert moves == []
+
+        await controller.perform_error_action(error.id, "move-zigbee")  # sleepy devices may need a wake or re-pair
+
+        assert moves == [20]
+        assert not output.errors
+    finally:
+        await controller.stop()
+
+
+async def test_moving_thread_has_the_hub_adopt_its_network(zigpy_apps, monkeypatch):
+    controller, output, moves, adopted = await _on_thread(zigpy_apps, monkeypatch, device=True)
+    try:
+        [error] = output.errors.values()
+
+        await controller.perform_error_action(error.id, "move-thread")  # its border routers move it to Zigbee's
+
+        adopted.assert_awaited_once()
+        assert (moves, output.errors) == ([], {})
+        with pytest.raises(LookupError):
+            await controller.perform_error_action(error.id, "move-everything")
+    finally:
+        await controller.stop()

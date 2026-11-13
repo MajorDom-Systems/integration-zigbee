@@ -443,6 +443,18 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 await self._open()
         return ImportReport(applied=network_parts, skipped=skipped)
 
+    async def _forget_network(self):
+        """Leave the network the coordinator keeps in its own memory after a factory reset: its key went with the Hub's
+        data. The start forms a new one."""
+        assert self._application is not None, "created, not started"
+        log.info("[START] the Hub was factory reset: the coordinator leaves its network")
+        await self._application.connect()
+        try:
+            await self._application.reset_network_info()
+        finally:
+            await self._application.disconnect()
+        self.platform.network_forgotten(self)
+
     async def _open(self):
         """Starts zigpy on the bound radio and takes over the devices on its network."""
         link = self.peripherals.endpoint("zigbee")
@@ -464,6 +476,8 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         # Kept before it starts the radio: stop() then closes what a failed or cut short start opened
         self._application = await application_cls.new(config=config, start_radio=False)
         try:
+            if self.platform.forgets_network(self):
+                await self._forget_network()
             await self._application.startup(auto_form=True)
         except Exception as e:
             if "locked" in str(e).lower() or "permission" in str(e).lower():

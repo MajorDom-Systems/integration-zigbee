@@ -83,6 +83,7 @@ log = logging.getLogger(__name__)
 _MAX_ATTRS_PER_REQUEST = 25
 # Upper bound of one fetch: a sleeping device answers nothing, each cluster read then waits out its own timeout
 _FETCH_TIMEOUT = 60
+_CONTROL_TIMEOUT = 330  # seconds a radio service may take to form or restore a network (it allows itself 300)
 
 
 def _log_task_exception(task: asyncio.Task[Any]):
@@ -275,6 +276,24 @@ def _read_backup(backup: bytes) -> zigpy.backups.NetworkBackup:
         raise ValueError(f"Not a Zigbee coordinator backup: {error!r}") from None
 
 
+async def _call_control(address: str, command: str, payload: bytes = b""):
+    """Has a radio service run ``command`` on the radio's own link (``host:port`` of its endpoint's ``control``): the
+    calls that form a network time out over its EZSP bridge."""
+    host, port = address.rsplit(":", 1)
+    reader, writer = await asyncio.open_connection(host, int(port))
+    try:
+        writer.write(command.encode() + b"\n" + payload)
+        await writer.drain()
+        writer.write_eof()
+        answer = (await asyncio.wait_for(reader.read(), _CONTROL_TIMEOUT)).decode().strip()
+    finally:
+        writer.close()
+    if answer != "ok":
+        raise IntegrationError(
+            "radio-control", f"The radio service failed to {command} the network: {answer or 'no answer'}"
+        )
+
+
 class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeController.Settings", ZBDeviceState]):
     """Bridges the Hub to Zigbee devices through a USB coordinator radio via zigpy.
 
@@ -385,11 +404,16 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         """Take over another coordinator's network from its ZHA or Z2M backup: its keys, PAN IDs and frame counters
         (zigpy moves them ahead) onto this radio, which starts afresh on it."""
         network = _read_backup(backup)
+        control = self.peripherals.endpoint("zigbee").params.get("control")
         async with self._radio_lock:
             assert self._application is not None, "started"
             log.info(f"[RESTORE] taking over the network 0x{int(network.network_info.pan_id):04X}")
-            await self._application.backups.restore_backup(network)
-            await self._close()
+            if control is None:
+                await self._application.backups.restore_backup(network)
+                await self._close()
+            else:
+                await self._close()
+                await _call_control(control, "restore", json.dumps(network.as_dict(), default=str).encode())
             await self._open()
 
     async def _open(self):

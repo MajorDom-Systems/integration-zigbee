@@ -21,7 +21,7 @@ import zigpy.types as t
 import zigpy.zcl
 import zigpy.zdo.types as zdo_t
 from conftest import DEVICE_ID, PARAM_ATTRIBUTE_ID, PARAM_COMMAND_ID, wait_for
-from majordom_integration_sdk import DeviceIdTakenError, Peripherals
+from majordom_integration_sdk import DeviceIdTakenError, Endpoint, Peripherals
 from majordom_integration_sdk.runtime import PeripheralState, Pinned, Runtime, StatusKind
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.parameter import Parameter, ParameterDataType
@@ -1007,3 +1007,29 @@ async def test_a_backup_that_isn_t_a_coordinator_s_is_refused(zigbee, backup):
     controller, *_ = zigbee
     with pytest.raises(ValueError):
         await controller.restore_network(backup)
+
+
+async def test_a_radio_service_restores_the_backup_on_its_own_link(zigbee, zigpy_apps, monkeypatch):
+    controller, *_ = zigbee
+    received: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        received.append(await reader.read())
+        writer.write(b"ok\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    radio = Endpoint("zigbee", "ezsp", "socket://127.0.0.1:9999", params={"control": f"127.0.0.1:{port}"})
+    controller.peripherals = Peripherals({"zigbee": radio})
+    backup = _backup()
+
+    async with server:
+        await controller.restore_network(json.dumps(backup.as_dict(), default=str).encode())
+
+    [request] = received  # not written over the EZSP bridge, which loses frames: the service does it on the pty
+    command, payload = request.split(b"\n", 1)
+    assert command == b"restore"
+    assert zigpy.backups.NetworkBackup.from_dict(json.loads(payload)) == backup
+    assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]

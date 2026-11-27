@@ -3,7 +3,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Coroutine
+from collections.abc import Collection, Coroutine
 from enum import Enum
 from typing import Any, ClassVar, cast, override
 from uuid import UUID
@@ -11,7 +11,19 @@ from uuid import UUID
 import zigpy.backups
 import zigpy.endpoint
 import zigpy.zcl
-from majordom_integration_sdk import STABLE_RUN, AbstractController, Endpoint, IntegrationError, Need, Platform
+from majordom_integration_sdk import (
+    STABLE_RUN,
+    AbstractController,
+    Endpoint,
+    ImportMode,
+    ImportOffer,
+    ImportPart,
+    ImportReport,
+    ImportSource,
+    IntegrationError,
+    Need,
+    Platform,
+)
 from majordom_integration_sdk import SettingsExtraField as Extra
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import (
@@ -83,6 +95,7 @@ log = logging.getLogger(__name__)
 _MAX_ATTRS_PER_REQUEST = 25
 # Upper bound of one fetch: a sleeping device answers nothing, each cluster read then waits out its own timeout
 _FETCH_TIMEOUT = 60
+_NETWORK = "network"  # the import part of a coordinator backup
 _CONTROL_TIMEOUT = 330  # seconds a radio service may take to form or restore a network (it allows itself 300)
 
 
@@ -400,10 +413,24 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         await self._application.set_tx_power(tx_power)
         return True
 
-    async def restore_network(self, backup: bytes):
-        """Take over another coordinator's network from its ZHA or Z2M backup: its keys, PAN IDs and frame counters
-        (zigpy moves them ahead) onto this radio, which starts afresh on it."""
-        network = _read_backup(backup)
+    @override
+    async def import_inspect(self, source: ImportSource) -> ImportOffer:
+        """A ZHA or Z2M coordinator backup offers its network; its devices come back with it, rejoining on their own."""
+        info = _read_backup(source.data).network_info
+        label = f"Zigbee network 0x{int(info.pan_id):04X} on channel {info.channel}"
+        return ImportOffer([ImportPart(_NETWORK, label)], suggested_mode=ImportMode.REPLACE)
+
+    @override
+    async def import_data(self, source: ImportSource, parts: Collection[ImportPart], mode: ImportMode) -> ImportReport:
+        """Take over another coordinator's network: its keys, PAN IDs and frame counters (zigpy moves them ahead) onto
+        this radio, which starts afresh on it. A radio holds one network, so it only replaces."""
+        skipped = {part: "not in a Zigbee backup" for part in parts if part.kind != _NETWORK}
+        network_parts = [part for part in parts if part.kind == _NETWORK]
+        if mode is not ImportMode.REPLACE:
+            return ImportReport(skipped=skipped | dict.fromkeys(network_parts, "a radio holds one network: replace it"))
+        if not network_parts:
+            return ImportReport(skipped=skipped)
+        network = _read_backup(source.data)
         control = self.peripherals.endpoint("zigbee").params.get("control")
         async with self._radio_lock:
             assert self._application is not None, "started"
@@ -415,6 +442,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 await self._close()
                 await _call_control(control, "restore", json.dumps(network.as_dict(), default=str).encode())
             await self._open()
+        return ImportReport(applied=network_parts, skipped=skipped)
 
     async def _open(self):
         """Starts zigpy on the bound radio and takes over the devices on its network."""

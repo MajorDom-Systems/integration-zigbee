@@ -21,7 +21,7 @@ import zigpy.types as t
 import zigpy.zcl
 import zigpy.zdo.types as zdo_t
 from conftest import DEVICE_ID, PARAM_ATTRIBUTE_ID, PARAM_COMMAND_ID, wait_for
-from majordom_integration_sdk import DeviceIdTakenError, Endpoint, Peripherals
+from majordom_integration_sdk import DeviceIdTakenError, Endpoint, ImportMode, ImportPart, ImportSource, Peripherals
 from majordom_integration_sdk.runtime import PeripheralState, Pinned, Runtime, StatusKind
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.parameter import Parameter, ParameterDataType
@@ -990,7 +990,11 @@ async def test_a_network_is_taken_over_from_another_coordinator_s_backup(zigbee,
     monkeypatch.setattr(conftest._MockZigpyApp, "write_network_info", write_network_info)
     backup = _backup()
 
-    await controller.restore_network(json.dumps(getattr(backup, as_)(), default=str).encode())
+    source = ImportSource.of(json.dumps(getattr(backup, as_)(), default=str).encode())
+    offer = await controller.import_inspect(source)
+    assert offer.suggested_mode is ImportMode.REPLACE
+    report = await controller.import_data(source, offer.parts, ImportMode.REPLACE)
+    assert report.applied == offer.parts and not report.skipped
 
     [network] = written  # its devices go on working: same keys and PAN IDs, frame counters ahead of the old ones
     assert (network.pan_id, network.extended_pan_id, network.network_key.key) == (
@@ -1006,7 +1010,7 @@ async def test_a_network_is_taken_over_from_another_coordinator_s_backup(zigbee,
 async def test_a_backup_that_isn_t_a_coordinator_s_is_refused(zigbee, backup):
     controller, *_ = zigbee
     with pytest.raises(ValueError):
-        await controller.restore_network(backup)
+        await controller.import_inspect(ImportSource.of(backup))
 
 
 async def test_a_radio_service_restores_the_backup_on_its_own_link(zigbee, zigpy_apps, monkeypatch):
@@ -1026,10 +1030,22 @@ async def test_a_radio_service_restores_the_backup_on_its_own_link(zigbee, zigpy
     backup = _backup()
 
     async with server:
-        await controller.restore_network(json.dumps(backup.as_dict(), default=str).encode())
+        await controller.import_data(
+            ImportSource.of(json.dumps(backup.as_dict(), default=str).encode()), [_NETWORK_PART], ImportMode.REPLACE
+        )
 
     [request] = received  # not written over the EZSP bridge, which loses frames: the service does it on the pty
     command, payload = request.split(b"\n", 1)
     assert command == b"restore"
     assert zigpy.backups.NetworkBackup.from_dict(json.loads(payload)) == backup
     assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]
+
+
+_NETWORK_PART = ImportPart("network", "Zigbee network")
+
+
+async def test_a_network_is_only_replaced_never_amended(zigbee):
+    controller, *_ = zigbee
+    source = ImportSource.of(json.dumps(_backup().as_dict(), default=str).encode())
+    report = await controller.import_data(source, [_NETWORK_PART, ImportPart("device", "Lamp")], ImportMode.AMEND)
+    assert not report.applied and set(report.skipped) == {_NETWORK_PART, ImportPart("device", "Lamp")}

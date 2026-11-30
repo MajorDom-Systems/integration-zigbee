@@ -1080,6 +1080,7 @@ async def test_a_network_is_only_replaced_never_amended(zigbee):
     report = await controller.import_data(source, [_NETWORK_PART, ImportPart("device", "Lamp")], ImportMode.AMEND)
     assert not report.applied and set(report.skipped) == {_NETWORK_PART, ImportPart("device", "Lamp")}
 
+
 async def test_after_a_factory_reset_the_coordinator_forms_a_new_network_once(zigpy_apps, monkeypatch):
     # an EZSP stick keeps its network in its flash: the Hub before the reset held its key
     calls: list[str] = []

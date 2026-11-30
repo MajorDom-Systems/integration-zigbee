@@ -450,11 +450,14 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         data. The start forms a new one."""
         assert self._application is not None, "created, not started"
         log.info("[START] the Hub was factory reset: the coordinator leaves its network")
-        await self._application.connect()
-        try:
-            await self._application.reset_network_info()
-        finally:
-            await self._application.disconnect()
+        if (control := self.peripherals.endpoint("zigbee").params.get("control")) is not None:
+            await _call_control(control, "form")  # its network calls time out over the EZSP bridge
+        else:
+            await self._application.connect()
+            try:
+                await self._application.reset_network_info()
+            finally:
+                await self._application.disconnect()
         self.platform.network_forgotten(self)
 
     async def _open(self):

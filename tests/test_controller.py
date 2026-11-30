@@ -1103,6 +1103,38 @@ async def test_after_a_factory_reset_the_coordinator_forms_a_new_network_once(zi
     assert calls == ["connect", "reset_network_info", "disconnect", "startup", "startup"]
 
 
+async def test_after_a_factory_reset_a_radio_service_forms_the_new_network_on_its_own_link(zigpy_apps, monkeypatch):
+    # a multi-PAN radio: the network calls time out over its EZSP bridge, the service forms on the radio's link
+    calls: list[str] = []
+    commands: list[bytes] = []
+
+    async def record(app, name: str, *args, **kwargs):
+        calls.append(name)
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        commands.append(await reader.read())
+        writer.write(b"ok\n")
+        await writer.drain()
+        writer.close()
+
+    for name in ("connect", "reset_network_info", "disconnect"):
+        monkeypatch.setattr(conftest._MockZigpyApp, name, functools.partialmethod(record, name))
+    monkeypatch.setattr(conftest._MockZigpyApp, "startup", lambda app, *, auto_form=False: record(app, "startup"))
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    control = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    controller = ZigBeeController(replace(build_test_platform(), factory_reset=True))
+    controller.output = RecordingControllerOutput()
+    controller.peripherals = Peripherals({"zigbee": replace(conftest.RADIO, params={"control": control})})
+
+    async with server:
+        await controller.start()
+        await controller.stop()
+        await controller.start()  # restarts keep the network it formed
+        await controller.stop()
+
+    assert commands == [b"form\n"] and calls == ["startup", "startup"]
+
+
 MULTIPAN = Endpoint("zigbee", "ezsp", "/dev/null", params={"multipan": True})  # one channel for Zigbee and Thread
 
 

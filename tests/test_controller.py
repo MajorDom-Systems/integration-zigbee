@@ -1,6 +1,7 @@
 """Unit tests driving ZigBeeController directly against the in-memory zigpy stub."""
 
 import asyncio
+import json
 import threading
 import time
 from dataclasses import replace
@@ -13,13 +14,14 @@ import pytest
 import pytest_asyncio
 import zhaquirks
 import zigpy.application
+import zigpy.backups
 import zigpy.device
 import zigpy.state as app_state
 import zigpy.types as t
 import zigpy.zcl
 import zigpy.zdo.types as zdo_t
 from conftest import DEVICE_ID, PARAM_ATTRIBUTE_ID, PARAM_COMMAND_ID, wait_for
-from majordom_integration_sdk import DeviceIdTakenError, Peripherals
+from majordom_integration_sdk import DeviceIdTakenError, Endpoint, ImportMode, ImportPart, ImportSource, Peripherals
 from majordom_integration_sdk.runtime import PeripheralState, Pinned, Runtime, StatusKind
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.parameter import Parameter, ParameterDataType
@@ -949,3 +951,123 @@ async def test_the_quirks_load_off_the_event_loop(zigpy_apps, monkeypatch):
 def test_the_package_exports_its_controller_and_usb_driver():
     driver, controller = majordom_zigbee.peripherals(build_test_platform())
     assert isinstance(driver, ZigpyDriver) and isinstance(controller, ZigBeeController)
+
+
+def _backup() -> zigpy.backups.NetworkBackup:
+    """Another coordinator's network: what ZHA downloads and Z2M keeps (coordinator_backup.json)."""
+    return zigpy.backups.NetworkBackup(
+        network_info=app_state.NetworkInfo(
+            extended_pan_id=t.ExtendedPanId.convert("11:22:33:44:55:66:77:88"),
+            pan_id=t.PanId(0x4321),
+            nwk_update_id=t.uint8_t(0),
+            nwk_manager_id=t.NWK(0x0000),
+            channel=t.uint8_t(15),
+            channel_mask=t.Channels(t.Channels.CHANNEL_15),
+            security_level=t.uint8_t(5),
+            network_key=app_state.Key(key=t.KeyData(range(16)), tx_counter=t.uint32_t(1234), seq=t.uint8_t(0)),
+            tc_link_key=app_state.Key(key=t.KeyData(b"ZigBeeAlliance09"), partner_ieee=conftest.NCP_IEEE),
+            key_table=[],
+            children=[],
+            nwk_addresses={},
+            stack_specific={},
+        ),
+        node_info=app_state.NodeInfo(
+            nwk=t.NWK(0x0000),
+            ieee=t.EUI64.convert("00:11:22:33:44:55:66:77"),
+            logical_type=zdo_t.LogicalType.Coordinator,
+        ),
+    )
+
+
+@pytest.mark.parametrize("as_", ["as_dict", "as_open_coordinator_json"], ids=["zha", "z2m"])
+async def test_a_network_is_taken_over_from_another_coordinator_s_backup(zigbee, zigpy_apps, monkeypatch, as_):
+    controller, _output, _repo, app = zigbee
+    written: list[app_state.NetworkInfo] = []
+
+    async def write_network_info(app, *, network_info, node_info):
+        written.append(network_info)
+
+    monkeypatch.setattr(conftest._MockZigpyApp, "write_network_info", write_network_info)
+    backup = _backup()
+
+    source = ImportSource.of(json.dumps(getattr(backup, as_)(), default=str).encode())
+    offer = await controller.import_inspect(source)
+    assert offer.suggested_mode is ImportMode.REPLACE
+    report = await controller.import_data(source, offer.parts, ImportMode.REPLACE)
+    assert report.applied == offer.parts and not report.skipped
+
+    [network] = written  # its devices go on working: same keys and PAN IDs, frame counters ahead of the old ones
+    assert (network.pan_id, network.extended_pan_id, network.network_key.key) == (
+        backup.network_info.pan_id,
+        backup.network_info.extended_pan_id,
+        backup.network_info.network_key.key,
+    )
+    assert network.network_key.tx_counter > backup.network_info.network_key.tx_counter
+    assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]  # started afresh on it
+
+
+@pytest.mark.parametrize("backup", [b"not json", b"{}", b'{"metadata": {"format": "zigpy/open-coordinator-backup"}}'])
+async def test_a_backup_that_isn_t_a_coordinator_s_is_refused(zigbee, backup):
+    controller, *_ = zigbee
+    with pytest.raises(ValueError):
+        await controller.import_inspect(ImportSource.of(backup))
+
+
+async def test_a_radio_service_restores_the_backup_on_its_own_link(zigbee, zigpy_apps, monkeypatch):
+    controller, *_ = zigbee
+    received: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        received.append(await reader.read())
+        writer.write(b"ok\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    radio = Endpoint("zigbee", "ezsp", "socket://127.0.0.1:9999", params={"control": f"127.0.0.1:{port}"})
+    controller.peripherals = Peripherals({"zigbee": radio})
+    backup = _backup()
+
+    async with server:
+        await controller.import_data(
+            ImportSource.of(json.dumps(backup.as_dict(), default=str).encode()), [_NETWORK_PART], ImportMode.REPLACE
+        )
+
+    [request] = received  # not written over the EZSP bridge, which loses frames: the service does it on the pty
+    command, payload = request.split(b"\n", 1)
+    assert command == b"restore"
+    assert zigpy.backups.NetworkBackup.from_dict(json.loads(payload)) == backup
+    assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]
+
+
+async def test_a_radio_service_that_fails_the_restore_says_so_and_the_radio_runs_again(zigbee, zigpy_apps):
+    controller, *_ = zigbee
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        await reader.read()
+        writer.write(b"form failed\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    radio = Endpoint("zigbee", "ezsp", "socket://127.0.0.1:9999", params={"control": f"127.0.0.1:{port}"})
+    controller.peripherals = Peripherals({"zigbee": radio})
+    source = ImportSource.of(json.dumps(_backup().as_dict(), default=str).encode())
+
+    async with server:
+        with pytest.raises(ConnectionError, match="form failed"):
+            await controller.import_data(source, [_NETWORK_PART], ImportMode.REPLACE)
+
+    assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]
+
+
+_NETWORK_PART = ImportPart("network", "Zigbee network")
+
+
+async def test_a_network_is_only_replaced_never_amended(zigbee):
+    controller, *_ = zigbee
+    source = ImportSource.of(json.dumps(_backup().as_dict(), default=str).encode())
+    report = await controller.import_data(source, [_NETWORK_PART, ImportPart("device", "Lamp")], ImportMode.AMEND)
+    assert not report.applied and set(report.skipped) == {_NETWORK_PART, ImportPart("device", "Lamp")}

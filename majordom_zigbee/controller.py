@@ -3,14 +3,27 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Coroutine
+from collections.abc import Collection, Coroutine
 from enum import Enum
 from typing import Any, ClassVar, cast, override
 from uuid import UUID
 
+import zigpy.backups
 import zigpy.endpoint
 import zigpy.zcl
-from majordom_integration_sdk import STABLE_RUN, AbstractController, Endpoint, IntegrationError, Need, Platform
+from majordom_integration_sdk import (
+    STABLE_RUN,
+    AbstractController,
+    Endpoint,
+    ImportMode,
+    ImportOffer,
+    ImportPart,
+    ImportReport,
+    ImportSource,
+    IntegrationError,
+    Need,
+    Platform,
+)
 from majordom_integration_sdk import SettingsExtraField as Extra
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import (
@@ -82,6 +95,8 @@ log = logging.getLogger(__name__)
 _MAX_ATTRS_PER_REQUEST = 25
 # Upper bound of one fetch: a sleeping device answers nothing, each cluster read then waits out its own timeout
 _FETCH_TIMEOUT = 60
+_NETWORK = "network"  # the import part of a coordinator backup
+_CONTROL_TIMEOUT = 330  # seconds a radio service may take to form or restore a network (it allows itself 300)
 
 
 def _log_task_exception(task: asyncio.Task[Any]):
@@ -263,6 +278,33 @@ def _check_zcl_failures(
         log.error(f"{log_prefix} ZCL failures:\n\t{details}")
 
 
+def _read_backup(backup: bytes) -> zigpy.backups.NetworkBackup:
+    """A coordinator's backup, Z2M's (open coordinator format) or ZHA's (zigpy's); ValueError for anything else."""
+    try:
+        obj = json.loads(backup)
+        if obj.get("metadata", {}).get("format") == "zigpy/open-coordinator-backup":
+            return zigpy.backups.NetworkBackup.from_open_coordinator_json(obj)
+        return zigpy.backups.NetworkBackup.from_dict(obj)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"Not a Zigbee coordinator backup: {error!r}") from None
+
+
+async def _call_control(address: str, command: str, payload: bytes = b""):
+    """Has a radio service run ``command`` on the radio's own link (``host:port`` of its endpoint's ``control``): the
+    calls that form a network time out over its EZSP bridge."""
+    host, port = address.rsplit(":", 1)
+    reader, writer = await asyncio.open_connection(host, int(port))
+    try:
+        writer.write(command.encode() + b"\n" + payload)
+        await writer.drain()
+        writer.write_eof()
+        answer = (await asyncio.wait_for(reader.read(), _CONTROL_TIMEOUT)).decode().strip()
+    finally:
+        writer.close()
+    if answer != "ok":
+        raise ConnectionError(f"The radio service failed to {command} the network: {answer or 'no answer'}")
+
+
 class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeController.Settings", ZBDeviceState]):
     """Bridges the Hub to Zigbee devices through a USB coordinator radio via zigpy.
 
@@ -368,6 +410,38 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             return False
         await self._application.set_tx_power(tx_power)
         return True
+
+    @override
+    async def import_inspect(self, source: ImportSource) -> ImportOffer:
+        """A ZHA or Z2M coordinator backup offers its network; its devices come back with it, rejoining on their own."""
+        info = _read_backup(source.data).network_info
+        label = f"Zigbee network 0x{int(info.pan_id):04X} on channel {info.channel}"
+        return ImportOffer([ImportPart(_NETWORK, label)], suggested_mode=ImportMode.REPLACE)
+
+    @override
+    async def import_data(self, source: ImportSource, parts: Collection[ImportPart], mode: ImportMode) -> ImportReport:
+        """Take over another coordinator's network: its keys, PAN IDs and frame counters (zigpy moves them ahead) onto
+        this radio, which starts afresh on it. A radio holds one network, so it only replaces."""
+        skipped = {part: "not in a Zigbee backup" for part in parts if part.kind != _NETWORK}
+        network_parts = [part for part in parts if part.kind == _NETWORK]
+        if mode is not ImportMode.REPLACE:
+            return ImportReport(skipped=skipped | dict.fromkeys(network_parts, "a radio holds one network: replace it"))
+        if not network_parts:
+            return ImportReport(skipped=skipped)
+        network = _read_backup(source.data)
+        control = self.peripherals.endpoint("zigbee").params.get("control")
+        async with self._radio_lock:
+            assert self._application is not None, "started"
+            log.info(f"[RESTORE] taking over the network 0x{int(network.network_info.pan_id):04X}")
+            if control is None:
+                await self._application.backups.restore_backup(network)
+            await self._close()
+            try:
+                if control is not None:
+                    await _call_control(control, "restore", json.dumps(network.as_dict(), default=str).encode())
+            finally:  # on the network it had, when the service could not restore
+                await self._open()
+        return ImportReport(applied=network_parts, skipped=skipped)
 
     async def _open(self):
         """Starts zigpy on the bound radio and takes over the devices on its network."""

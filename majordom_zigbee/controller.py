@@ -15,6 +15,7 @@ from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
     Endpoint,
+    ErrorAction,
     ImportMode,
     ImportOffer,
     ImportPart,
@@ -49,6 +50,7 @@ from zigpy.config import (
     CONF_DEVICE_FLOW_CONTROL,
     CONF_DEVICE_PATH,
     CONF_NWK,
+    CONF_NWK_CHANNEL,
     CONF_NWK_TX_POWER,
 )
 from zigpy.device import Device as ZPDevice  # ZP - ZigPy
@@ -443,6 +445,21 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 await self._open()
         return ImportReport(applied=network_parts, skipped=skipped)
 
+    async def _forget_network(self):
+        """Leave the network the coordinator keeps in its own memory after a factory reset: its key went with the Hub's
+        data. The start forms a new one."""
+        assert self._application is not None, "created, not started"
+        log.info("[START] the Hub was factory reset: the coordinator leaves its network")
+        if (control := self.peripherals.endpoint("zigbee").params.get("control")) is not None:
+            await _call_control(control, "form")  # its network calls time out over the EZSP bridge
+        else:
+            await self._application.connect()
+            try:
+                await self._application.reset_network_info()
+            finally:
+                await self._application.disconnect()
+        self.platform.network_forgotten(self)
+
     async def _open(self):
         """Starts zigpy on the bound radio and takes over the devices on its network."""
         link = self.peripherals.endpoint("zigbee")
@@ -455,6 +472,8 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             CONF_DATABASE: self._zigbe_db,
             CONF_NWK: {} if tx_power is None else {CONF_NWK_TX_POWER: tx_power},
         }
+        if (thread_channel := self._thread_channel()) is not None:
+            config[CONF_NWK][CONF_NWK_CHANNEL] = thread_channel  # where it forms
 
         # Register per-device quirks before the radio starts interviewing devices.
         await _ensure_quirks_loaded()
@@ -464,6 +483,8 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         # Kept before it starts the radio: stop() then closes what a failed or cut short start opened
         self._application = await application_cls.new(config=config, start_radio=False)
         try:
+            if self.platform.forgets_network(self):
+                await self._forget_network()
             await self._application.startup(auto_form=True)
         except Exception as e:
             if "locked" in str(e).lower() or "permission" in str(e).lower():
@@ -478,6 +499,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         log.debug(f"[READY] connected to {self._zigbee_device_path}")
         network = self._application.state.network_info
         self.settings.channel, self.settings.pan_id = int(network.channel), f"0x{int(network.pan_id):04X}"
+        await self._share_channel_with_thread()
         self.settings.extended_pan_id = str(network.extended_pan_id)
 
         self._availability.clear()  # report every device's availability afresh
@@ -1140,6 +1162,71 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         if self._reconnecting:
             return ZBConnectionError("The Zigbee radio is reconnecting")
         return ZBConnectionError("ZigBee application is not started")
+
+    # -------------------------------------------------------------------------
+    # Thread's channel
+    # -------------------------------------------------------------------------
+
+    THREAD_CHANNEL_ERROR: ClassVar[str] = "thread-channel"
+    _thread_clash = False  # its error reported, not resolved yet
+
+    def _thread_channel(self) -> int | None:
+        """The channel Zigbee has to be on for Thread: a multi-PAN radio listens on one, and the Thread network the
+        user imported stays on its own (the Hub's own follows Zigbee instead)."""
+        if not self.peripherals.endpoint("zigbee").params.get("multipan") or self.platform.thread_origin != "imported":
+            return None
+        return self.platform.thread_channel
+
+    async def _share_channel_with_thread(self):
+        """Move onto Thread's channel a network with no devices yet; with devices, ask the user which network moves."""
+        assert self._application is not None, "started"
+        channel = self._thread_channel()
+        if channel is None or channel == self._application.state.network_info.channel:
+            await self._resolve_thread_clash()
+        elif any(device.nwk != 0x0000 for device in self._application.devices.values()):
+            message = (
+                f"The imported Thread network is on channel {channel}, the Zigbee network on "
+                f"{self._application.state.network_info.channel}: the radio serves both on one. Move Thread (every "
+                "border router and Thread device follows) or move Zigbee (sleeping devices may need a wake or re-pair)."
+            )
+            actions = (ErrorAction("move-thread", "Move Thread"), ErrorAction("move-zigbee", "Move Zigbee"))
+            self._thread_clash = True
+            await self.output.controller_did_encounter_error(
+                self, IntegrationError(self.THREAD_CHANNEL_ERROR, message, actions=actions)
+            )
+        else:
+            await self._move_to(channel)
+
+    async def _move_to(self, channel: int):
+        assert self._application is not None, "started"
+        log.info(f"[CHANNEL] moving the network to Thread's channel {channel}")
+        await self._application.move_network_to_channel(channel)
+        self.settings.channel = channel
+        await self._resolve_thread_clash()
+
+    async def _resolve_thread_clash(self):
+        if self._thread_clash:
+            self._thread_clash = False
+            await self.output.controller_did_resolve_error(self, self.THREAD_CHANNEL_ERROR)
+
+    @override
+    async def perform_error_action(self, error_id: str, action_id: str):
+        if error_id == self.THREAD_CHANNEL_ERROR and (channel := self._thread_channel()) is not None:
+            if action_id == "move-zigbee":
+                return await self._move_to(channel)
+            if action_id == "move-thread":
+                await self.platform.adopt_thread_network()  # the Hub's border routers move it onto Zigbee's
+                return await self._resolve_thread_clash()
+        await super().perform_error_action(error_id, action_id)
+
+    @override
+    async def platform_facts_did_change(self, before: Platform) -> bool:
+        if self._application is not None and (self.platform.thread_dataset, self.platform.thread_origin) != (
+            before.thread_dataset,
+            before.thread_origin,
+        ):
+            await self._share_channel_with_thread()
+        return True
 
     def _create_task[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         task = asyncio.create_task(coro)

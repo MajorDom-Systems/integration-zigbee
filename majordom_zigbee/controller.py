@@ -14,6 +14,7 @@ import zigpy.zcl
 from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
+    DeviceUnreachableError,
     Endpoint,
     ErrorAction,
     ImportMode,
@@ -34,7 +35,6 @@ from majordom_integration_sdk.schemas.device import (
     ParameterState,
     ProvidedCredentials,
 )
-from majordom_integration_sdk.schemas.event import DeviceParameterChange
 from majordom_integration_sdk.schemas.parameter import (
     ParameterDataType,
     ParameterRole,
@@ -54,6 +54,7 @@ from zigpy.config import (
     CONF_NWK_TX_POWER,
 )
 from zigpy.device import Device as ZPDevice  # ZP - ZigPy
+from zigpy.exceptions import ZigbeeException
 from zigpy.types import EUI64
 from zigpy.zcl.clusters.general import Identify
 from zigpy.zcl.foundation import Status as ZCLStatus
@@ -522,15 +523,12 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     )
                     await zbdevice.initialize()  # never raises: zigpy reports a failure as device_init_failure
 
-            # Any device in our DB that isn't on the network anymore is marked unavailable on boot.
+            # Any device in our DB that isn't on the network anymore stays unavailable: the Hub marked it so on stop.
             for device in await device_repo.get_all(as_=ZBDevice):
                 ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
-                if self._application.get_device(ieee):
+                if ieee in self._application.devices:
                     continue
-                device.available = False
-                device.last_error = f"Device {device.name} is no longer connected to the ZigBee network"
                 self._availability[device.physical_id] = False  # baseline for mid-session transitions
-                await device_repo.save(device)
         # the Hub marked them unavailable when Zigbee stopped
         for physical_id, zbdevice in list(self._connected_devices.items()):
             if _is_seen_lately(zbdevice):
@@ -580,7 +578,92 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         device.integration_data = ZBDeviceIntegrationData(ieee=self._mapper.convert_eui64_to_str(zbdevice.ieee))
         # Manufacturer-provided, read-only description — the ZCL model string.
         device.description = zbdevice.model or None
+        # The Hub saves the draft, tells the app the device is connected and then fetches it
+        device.available = True
+        self._availability[device.physical_id] = True
+        return device
+
+    async def unpair(self, device: ZBDevice):
+        if not self._application:
+            raise self._not_started()
+        if not device.integration_data.ieee:
+            return  # a record that never got its node
+        log.debug(f"[UNPAIR] ieee={device.integration_data.ieee}")
+        physical_id = self._mapper.device_uuid_from_ieee(
+            self._mapper.convert_str_to_eui64(device.integration_data.ieee)
+        )
+        # Still offered: the Hub's rollback of an unsaved pairing. The joined node needs no undo and stays the
+        # discovery the Hub retries from (the unpaired timer removes it if nobody does)
+        if physical_id not in self._majordom_discoveries:
+            try:
+                await self._application.remove(self._mapper.convert_str_to_eui64(device.integration_data.ieee))
+            except (TimeoutError, ZigbeeException) as e:
+                raise DeviceUnreachableError(f"Device {device.integration_data.ieee} did not answer: {e}") from e
+        for cluster, listener in self._subscriptions.pop(physical_id, []):
+            cluster.remove_listener(listener)
+        self._connected_devices.pop(physical_id, None)
+        self._availability.pop(physical_id, None)
+        if physical_id not in self._majordom_discoveries:
+            self._awaiting_zb_discoveries.pop(physical_id, None)
+
+    async def identify(self, device: ZBDevice):
+        if not self._application:
+            raise self._not_started()
+
+        ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
+
+        if not (zbdevice := self._application.devices.get(ieee)):
+            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
+        if not zbdevice.is_initialized:
+            raise ZBUnexpectedError(f"Device {ieee} is not initialized")
+
+        for endpoint in zbdevice.non_zdo_endpoints:
+            cluster = endpoint.in_clusters.get(Identify.cluster_id)
+            if not cluster:
+                continue
+            await cluster.identify(10)  # 10 - identification time
+
+    async def fetch(self, device: ZBDevice) -> ZBDeviceState | None:
+        if not self._application:
+            raise self._not_started()
+
+        ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
+
+        if not (zbdevice := self._application.devices.get(ieee)):
+            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
+        # The Hub saved it (it fetches only then): paired now, no longer offered
+        self._connected_devices[device.physical_id] = zbdevice
+        self._awaiting_zb_discoveries.pop(device.physical_id, None)
+        self._majordom_discoveries.pop(device.physical_id, None)
+        if not zbdevice.is_initialized:
+            log.debug(f"[FETCH] device={device.physical_id} is still being interviewed, skipping")
+            return None
+        if not self._is_subscribed(
+            device.physical_id, zbdevice
+        ):  # zigpy rebuilt its clusters (a re-interview, a quirk)
+            await self._subscribe(device.physical_id, zbdevice)
+        log.debug(f"[FETCH] start device={device.physical_id}({zbdevice.model})")
+        t0 = asyncio.get_event_loop().time()
+        state = ZBDeviceState.model_validate({**device.model_dump(), "parameters": []})
+        try:
+            async with asyncio.timeout(_FETCH_TIMEOUT):
+                answered = await self._read_state(state, zbdevice)
+        except TimeoutError:
+            log.warning(f"[FETCH] device={device.physical_id}({zbdevice.model}) took over {_FETCH_TIMEOUT}s")
+            return None
+        if not answered:
+            log.debug(f"[FETCH] device={device.physical_id}({zbdevice.model}) did not answer")
+            return None
+
+        duration = asyncio.get_event_loop().time() - t0
+        log.debug(f"[FETCH] done device={device.physical_id}({zbdevice.model}) duration={duration:.2f}s")
+        state.available = True
+        return state
+
+    async def _read_state(self, device: ZBDeviceState, zbdevice: ZPDevice) -> bool:
+        """Maps the node's parameters into ``device`` with their current values. False when it answered nothing."""
         parameters: list[ParameterState[ZBParameterIntegrationData]] = list()
+        answered = False
         # v2 QuirkBuilder entity judgment for this device (empty for non-quirked devices).
         quirk_ux = quirk_ux_map(zbdevice)
         for endpoint in zbdevice.non_zdo_endpoints:
@@ -590,23 +673,28 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 # Probe before mapping: a simple descriptor often lists clusters the firmware
                 # doesn't implement (e.g. Tuya relays with Metering/ElectricalMeasurement). The
                 # read marks unsupported attributes, so only what the device has gets exposed.
-                await self._read_cluster_attributes(
+                attr_values = await self._read_cluster_attributes(
                     device,
                     zbdevice,
                     endpoint,
                     cluster,
                     self._readable_attribute_ids(cluster),
-                    log_prefix="[PAIR]",
+                    log_prefix="[FETCH]",
                     timeout=2,
                 )
+                answered = answered or attr_values is not None
+                attr_values = attr_values or {}
                 if self._is_unimplemented(cluster):
-                    log.debug(f"[PAIR] skipping unimplemented {_zb_path(endpoint=endpoint, cluster=cluster)}")
+                    log.debug(f"[FETCH] skipping unimplemented {_zb_path(endpoint=endpoint, cluster=cluster)}")
                     continue
                 for attribute_id, attribute in cluster.attributes.items():
                     if cluster.is_attribute_unsupported(attribute_id):
                         continue
 
-                    value = None
+                    # unanswered: the last value zigpy cached
+                    value = self._mapper.normalize_zigbee_value(
+                        attr_values.get(attribute_id, cluster.get(attribute_id))
+                    )
 
                     # Classification via the priority ladder (see the zigbee README): our hand
                     # overrides > v2 quirk metadata > harvested zha judgment > fallback heuristic
@@ -627,7 +715,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     )
                     if source.startswith("fallback"):
                         log.warning(
-                            "[PAIR] uncurated attribute "
+                            "[FETCH] uncurated attribute "
                             f"{_zb_path(cluster=cluster, attr_id=attribute_id, attr_only=True)} -> "
                             f"{visibility.value} ({source}); add to OUR_ATTRIBUTE_UX or refresh the zha harvest"
                         )
@@ -656,7 +744,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     )
                     for missing_attr in missing_bounds:
                         log.debug(
-                            "[PAIR] metadata source "
+                            "[FETCH] metadata source "
                             f"{_zb_path(cluster=cluster, attr_id=missing_attr, attr_only=True)} not reported for "
                             f"{_zb_path(cluster=cluster, attr_id=attribute_id, attr_only=True)} — "
                             "quirk or unsupported; using wire-type default"
@@ -751,8 +839,8 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     )
         device.parameters = parameters
         main_parameter_id, main_spec = self._get_device_main_parameter(device.physical_id, zbdevice)
-        device.main_parameter = main_parameter_id
-        if main_parameter_id and main_spec is not None:
+        device.main_parameter = device.main_parameter or main_parameter_id  # the user's pick stays
+        if device.main_parameter == main_parameter_id and main_spec is not None:
             # Attach the one-tap send info to the chosen main parameter; drop the main parameter
             # if the target command/attribute wasn't actually exposed.
             main_parameter = next((p for p in parameters if p.id == main_parameter_id), None)
@@ -779,126 +867,17 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     ids.get(name, name): value for name, value in main_spec.default_arguments.items()
                 }
         log.debug(
-            f"[PAIR] mapped schema {_zb_path(device, zbdevice)}\n\t"
+            f"[FETCH] mapped schema {_zb_path(device, zbdevice)}\n\t"
             + "\n\t".join(
                 f"  {p.role.value:8} {p.visibility.value:8} {p.data_type.value:10} {p.name}  id={p.id}"
                 for p in parameters
             ),
         )
-        await self._subscribe(device.physical_id, zbdevice)
-        # The Hub saves the draft, tells the app the device is connected and then fetches it
-        device.available = True
-        self._availability[device.physical_id] = True
-        return device
-
-    async def unpair(self, device: ZBDevice):
-        if not self._application:
-            raise self._not_started()
-        if not device.integration_data.ieee:
-            return  # a record that never got its node
-        log.debug(f"[UNPAIR] ieee={device.integration_data.ieee}")
-        physical_id = self._mapper.device_uuid_from_ieee(
-            self._mapper.convert_str_to_eui64(device.integration_data.ieee)
+        return answered or not any(
+            self._readable_attribute_ids(cluster)
+            for endpoint in zbdevice.non_zdo_endpoints
+            for cluster in endpoint.in_clusters.values()
         )
-        try:
-            # Still offered: the Hub's rollback of an unsaved pairing. The joined node needs no undo and stays the
-            # discovery the Hub retries from (the unpaired timer removes it if nobody does)
-            if physical_id not in self._majordom_discoveries:
-                await self._application.remove(self._mapper.convert_str_to_eui64(device.integration_data.ieee))
-        finally:
-            for cluster, listener in self._subscriptions.pop(physical_id, []):
-                cluster.remove_listener(listener)
-            self._connected_devices.pop(physical_id, None)
-            self._availability.pop(physical_id, None)
-            if physical_id not in self._majordom_discoveries:
-                self._awaiting_zb_discoveries.pop(physical_id, None)
-
-    async def identify(self, device: ZBDevice):
-        if not self._application:
-            raise self._not_started()
-
-        ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
-
-        if not (zbdevice := self._application.devices.get(ieee)):
-            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
-        if not zbdevice.is_initialized:
-            raise ZBUnexpectedError(f"Device {ieee} is not initialized")
-
-        for endpoint in zbdevice.non_zdo_endpoints:
-            cluster = endpoint.in_clusters.get(Identify.cluster_id)
-            if not cluster:
-                continue
-            await cluster.identify(10)  # 10 - identification time
-
-    async def fetch(self, device: ZBDevice):
-        if not self._application:
-            raise self._not_started()
-
-        ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
-
-        if not (zbdevice := self._application.devices.get(ieee)):
-            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
-        # The Hub saved it (it fetches only then): paired now, no longer offered
-        self._connected_devices[device.physical_id] = zbdevice
-        self._awaiting_zb_discoveries.pop(device.physical_id, None)
-        self._majordom_discoveries.pop(device.physical_id, None)
-        if not zbdevice.is_initialized:
-            log.debug(f"[FETCH] device={device.physical_id} is still being interviewed, skipping")
-            return
-        if not self._is_subscribed(
-            device.physical_id, zbdevice
-        ):  # zigpy rebuilt its clusters (a re-interview, a quirk)
-            await self._subscribe(device.physical_id, zbdevice)
-        events: list[DeviceParameterChange] = list()
-        log.debug(f"[FETCH] start device={device.physical_id}({zbdevice.model})")
-        t0 = asyncio.get_event_loop().time()
-        try:
-            async with asyncio.timeout(_FETCH_TIMEOUT):
-                for endpoint in zbdevice.non_zdo_endpoints:
-                    for cluster_id, cluster in endpoint.in_clusters.items():
-                        attr_values = await self._read_cluster_attributes(
-                            device,
-                            zbdevice,
-                            endpoint,
-                            cluster,
-                            self._readable_attribute_ids(cluster),
-                            log_prefix="[FETCH]",
-                            timeout=2,
-                        )
-                        if self._is_unimplemented(cluster):
-                            continue  # pairing exposed no parameters for it
-
-                        for attribute_id in cluster.attributes:
-                            if cluster.is_attribute_unsupported(attribute_id) or attribute_id not in attr_values:
-                                continue  # unanswered: the device keeps its last known value
-                            events.append(
-                                DeviceParameterChange(
-                                    physical_id=device.physical_id,
-                                    parameter_id=self._mapper.attribute_parameter_uuid(
-                                        device.physical_id, endpoint.endpoint_id, cluster_id, attribute_id
-                                    ),
-                                    value=self._mapper.normalize_zigbee_value(attr_values[attribute_id]),
-                                )
-                            )
-                        for command in cluster.commands:
-                            events.append(
-                                DeviceParameterChange(
-                                    physical_id=device.physical_id,
-                                    parameter_id=self._mapper.command_parameter_uuid(
-                                        device.physical_id, endpoint.endpoint_id, cluster_id, command.id
-                                    ),
-                                    value=None,
-                                )
-                            )
-        except TimeoutError:
-            log.warning(
-                f"[FETCH] device={device.physical_id}({zbdevice.model}) took over {_FETCH_TIMEOUT}s, "
-                "reporting what it answered"
-            )
-
-        duration = asyncio.get_event_loop().time() - t0
-        log.debug(f"[FETCH] done device={device.physical_id}({zbdevice.model}) duration={duration:.2f}s")
-        await self.output.controller_did_receive_events(self, events)
 
     async def send_command(self, command: DeviceCommand, device: ZBDevice, parameter: ZBParameter):
         if not self._application:
@@ -1109,8 +1088,10 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         only_cache: bool = False,
         log_prefix: str = "[READ]",
         timeout: float | None = None,
-    ) -> dict[int, object]:
+    ) -> dict[int, object] | None:
+        """The values read; None when the device answered no request."""
         attr_values: dict[int, object] = {}
+        replied = False
         chunks = [ids[i : i + _MAX_ATTRS_PER_REQUEST] for i in range(0, len(ids), _MAX_ATTRS_PER_REQUEST)]
         for chunk in chunks:
             try:
@@ -1137,6 +1118,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 await asyncio.sleep(_INTER_CHUNK_DELAY)  # let bellows send pending ASH ACKs
                 continue
             await asyncio.sleep(_INTER_CHUNK_DELAY)  # pace chunks to prevent NCP ACK timeout
+            replied = True
             attr_values.update(values)
             _check_zcl_failures(
                 failures,
@@ -1147,7 +1129,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 endpoint=endpoint,
                 raise_errors=False,
             )
-        return attr_values
+        return attr_values if replied else None
 
     @staticmethod
     def _readable_attribute_ids(cluster: zigpy.zcl.Cluster) -> list[int]:

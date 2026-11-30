@@ -22,7 +22,15 @@ import zigpy.types as t
 import zigpy.zcl
 import zigpy.zdo.types as zdo_t
 from conftest import DEVICE_ID, PARAM_ATTRIBUTE_ID, PARAM_COMMAND_ID, wait_for
-from majordom_integration_sdk import DeviceIdTakenError, Endpoint, ImportMode, ImportPart, ImportSource, Peripherals
+from majordom_integration_sdk import (
+    DeviceIdTakenError,
+    DeviceUnreachableError,
+    Endpoint,
+    ImportMode,
+    ImportPart,
+    ImportSource,
+    Peripherals,
+)
 from majordom_integration_sdk.runtime import PeripheralState, Pinned, Runtime, StatusKind
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.parameter import Parameter, ParameterDataType
@@ -89,14 +97,17 @@ def _draft(discovery, **fields) -> ZBDeviceState:
 
 
 async def _pair_as_the_hub(controller, output, repository, discovery, draft=None) -> ZBDeviceState:
-    """pair_device, then the Hub's part: save, tell the app the device is connected, fetch."""
+    """pair_device, then the Hub's part: save, tell the app the device is connected, fetch and save what it read."""
     device = await controller.pair_device(discovery, draft or _draft(discovery), None)
     async with repository.session() as repo:
         await repo.save(device)
     if device.available:
         await output.controller_did_connect_device(controller, physical_id=device.physical_id)
-    await controller.fetch(device)
-    return device
+    state = await controller.fetch(device)
+    assert state is not None
+    async with repository.session() as repo:
+        await repo.save(state)
+    return state
 
 
 async def test_pairs_a_joined_device(zigbee):
@@ -113,7 +124,7 @@ async def test_pairs_a_joined_device(zigbee):
     assert device.integration_data.ieee == controller._mapper.convert_eui64_to_str(conftest.MOCK_IEEE)
     assert device.available
     assert device.name == "Mock Device" and device.room_id == UUID(int=1)  # the user's fields survive
-    assert len(device.parameters) > 0
+    assert device.parameters == []  # fetch maps them
 
 
 async def test_pairing_reports_nothing_about_the_device_and_leaves_the_repository_alone(zigbee):
@@ -217,6 +228,21 @@ async def test_unpair_tolerates_a_record_without_its_node(zigbee):
     assert conftest.MOCK_IEEE in app.devices
 
 
+async def test_unpair_of_an_unreachable_device_raises_and_changes_nothing_else(zigbee, monkeypatch):
+    controller, output, repository, app = zigbee
+    discovery = await _pair(zigbee)
+    device = await _device(repository, discovery.id)
+
+    async def unreachable(*_args, **_kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(app, "remove", unreachable)
+    with pytest.raises(DeviceUnreachableError):
+        await controller.unpair(device)
+    assert discovery.id in controller._connected_devices and controller._subscriptions[discovery.id]
+    assert await _device(repository, discovery.id) is not None  # the record stays: the Hub decides
+
+
 async def test_a_pairing_that_failed_halfway_is_retried_from_the_same_discovery(zigbee, monkeypatch):
     controller, output, repository, app = zigbee
     discovery = await _discover(controller, output)
@@ -225,7 +251,7 @@ async def test_a_pairing_that_failed_halfway_is_retried_from_the_same_discovery(
         raise RuntimeError("boom")
 
     with monkeypatch.context() as patched:
-        patched.setattr(controller, "_subscribe", fail)
+        patched.setattr(controller, "check_device_id", fail)
         with pytest.raises(RuntimeError):
             await controller.pair_device(discovery, draft := _draft(discovery), None)
     await controller.unpair(draft)  # the Hub's rollback
@@ -252,6 +278,44 @@ async def test_a_pairing_the_hub_never_saved_is_retried_from_the_same_discovery(
     _flip_the_switch(app)
     await asyncio.sleep(0.05)
     assert len(output.events) == 1  # subscribed once
+
+
+async def test_fetch_returns_the_read_device_and_saves_and_reports_nothing(zigbee, monkeypatch):
+    controller, output, repository, app = zigbee
+    discovery = await _pair(zigbee)
+    device = await _device(repository, discovery.id)
+    on_off = controller._mapper.attribute_parameter_uuid(
+        discovery.id, 1, OnOff.cluster_id, OnOff.AttributeDefs.on_off.id
+    )
+    _flip_the_switch(app)
+    await asyncio.sleep(0.05)
+    output.events.clear()
+
+    def no_repository(_controller):
+        raise AssertionError("fetch saves nothing")
+
+    monkeypatch.setattr(controller, "platform", replace(controller.platform, make_device_repository=no_repository))
+    state = await controller.fetch(device)
+
+    assert state is not None and state.available
+    assert (state.id, state.physical_id) == (device.id, device.physical_id)
+    assert state.parameters_dict[on_off].value is True  # the current value, from the device
+    assert len(state.parameters) > 1
+    assert output.events == []  # the Hub compares and saves: nothing reported
+    async with repository.session() as repo:
+        assert (await repo.state(physical_id=discovery.id, as_=ZBDeviceState)).parameters_dict[
+            on_off
+        ].value is None  # untouched
+
+
+async def test_fetch_keeps_the_main_parameter_the_user_picked(zigbee):
+    controller, output, repository, _app = zigbee
+    discovery = await _pair(zigbee)
+    device = await _device(repository, discovery.id)
+    picked = UUID(PARAM_ATTRIBUTE_ID)
+    device.main_parameter = picked
+    state = await controller.fetch(device)
+    assert state is not None and state.main_parameter == picked
 
 
 async def test_fetch_resubscribes_only_when_the_subscription_is_gone(zigbee, monkeypatch):
@@ -282,11 +346,8 @@ async def test_fetch_of_a_sleeping_device_is_not_a_failure(zigbee, monkeypatch):
 
     monkeypatch.setattr(zigpy.zcl.Cluster, "read_attributes", asleep)
     output.events.clear()
-    await controller.fetch(device)
-    on_off = controller._mapper.attribute_parameter_uuid(
-        discovery.id, 1, OnOff.cluster_id, OnOff.AttributeDefs.on_off.id
-    )
-    assert on_off not in {event.parameter_id for event in output.events}  # no None over the last known value
+    assert await controller.fetch(device) is None  # the Hub keeps what it has
+    assert output.events == []
 
 
 async def _restart_with_the_device_last_seen(zigbee, monkeypatch, hours_ago: float | None, *, mains: bool = False):
@@ -320,6 +381,21 @@ async def test_a_start_reports_the_paired_devices_seen_lately_connected(
     discovery = await _restart_with_the_device_last_seen(zigbee, monkeypatch, hours_ago, mains=mains)
     assert output.connected_devices == ([discovery.id] if connected else [])
     assert output.lost_devices == []  # the Hub holds them unavailable already
+
+
+async def test_a_start_saves_nothing_for_a_device_gone_from_the_network(zigbee, monkeypatch):
+    controller, output, repository, _app = zigbee
+    discovery = await _pair(zigbee)
+    await controller.stop()
+
+    async def startup(app, *, auto_form: bool = False):  # the network lost the device
+        pass
+
+    monkeypatch.setattr(conftest._MockZigpyApp, "startup", startup)
+    await controller.start()
+
+    assert (await _device(repository, discovery.id)).available  # the Hub marks it, not the integration
+    assert output.connected_devices.count(discovery.id) == 1  # only the pairing's
 
 
 async def test_any_message_from_a_device_seen_long_ago_brings_it_back(zigbee, monkeypatch):
@@ -569,7 +645,6 @@ async def test_ts0001_exposes_only_supported_clusters(zigbee, monkeypatch):
     controller, output, repository, _app = zigbee
     with patch.object(zigpy.zcl.Cluster, "read_attributes", new=_ts0001_read_attributes):
         discovery = await _pair(zigbee)
-        await wait_for(lambda: bool(output.events))  # the background fetch after pairing
     device = await _device(repository, discovery.id)
     async with repository.session() as repo:
         parameters = (await repo.state(physical_id=discovery.id, as_=ZBDeviceState)).parameters
@@ -578,8 +653,6 @@ async def test_ts0001_exposes_only_supported_clusters(zigbee, monkeypatch):
     # unimplemented clusters expose nothing, client-side (output) clusters have no attributes to read,
     # and the attribute-less Tuya clusters 0xE000/0xE001 (no quirk applied here) add nothing either
     assert clusters == {0x0000, 0x0003, 0x0004, 0x0005, OnOff.cluster_id}
-    # fetch reports values only for the parameters pairing exposed
-    assert {e.parameter_id for e in output.events} <= {p.id for p in parameters}
 
     # the relay itself stays exposed and controllable
     mapper = controller._mapper
@@ -608,10 +681,9 @@ async def test_an_unanswered_optional_cluster_read_is_a_warning_not_an_error(zig
     with patch.object(zigpy.zcl.Cluster, "read_attributes", new=read_attributes), caplog.at_level("DEBUG"):
         caplog.clear()
         await _pair(zigbee)
-        await wait_for(lambda: bool(output.events))
     timeouts = [r for r in caplog.records if "read_attributes" in r.getMessage() and "Metering" in r.getMessage()]
     assert timeouts and all(r.levelname == "WARNING" for r in timeouts)
-    assert metering_reads == 2  # one request each for pairing and the fetch, not one per chunk
+    assert metering_reads == 1  # one request, not one per chunk
 
 
 async def test_a_failed_background_task_is_logged_not_left_unretrieved(zigbee, caplog):

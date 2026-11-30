@@ -1041,6 +1041,28 @@ async def test_a_radio_service_restores_the_backup_on_its_own_link(zigbee, zigpy
     assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]
 
 
+async def test_a_radio_service_that_fails_the_restore_says_so_and_the_radio_runs_again(zigbee, zigpy_apps):
+    controller, *_ = zigbee
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        await reader.read()
+        writer.write(b"form failed\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    radio = Endpoint("zigbee", "ezsp", "socket://127.0.0.1:9999", params={"control": f"127.0.0.1:{port}"})
+    controller.peripherals = Peripherals({"zigbee": radio})
+    source = ImportSource.of(json.dumps(_backup().as_dict(), default=str).encode())
+
+    async with server:
+        with pytest.raises(ConnectionError, match="form failed"):
+            await controller.import_data(source, [_NETWORK_PART], ImportMode.REPLACE)
+
+    assert len(zigpy_apps) == 2 and controller._application is zigpy_apps[1]
+
+
 _NETWORK_PART = ImportPart("network", "Zigbee network")
 
 

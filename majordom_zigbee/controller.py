@@ -302,9 +302,7 @@ async def _call_control(address: str, command: str, payload: bytes = b""):
     finally:
         writer.close()
     if answer != "ok":
-        raise IntegrationError(
-            "radio-control", f"The radio service failed to {command} the network: {answer or 'no answer'}"
-        )
+        raise ConnectionError(f"The radio service failed to {command} the network: {answer or 'no answer'}")
 
 
 class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeController.Settings", ZBDeviceState]):
@@ -437,11 +435,12 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             log.info(f"[RESTORE] taking over the network 0x{int(network.network_info.pan_id):04X}")
             if control is None:
                 await self._application.backups.restore_backup(network)
-                await self._close()
-            else:
-                await self._close()
-                await _call_control(control, "restore", json.dumps(network.as_dict(), default=str).encode())
-            await self._open()
+            await self._close()
+            try:
+                if control is not None:
+                    await _call_control(control, "restore", json.dumps(network.as_dict(), default=str).encode())
+            finally:  # on the network it had, when the service could not restore
+                await self._open()
         return ImportReport(applied=network_parts, skipped=skipped)
 
     async def _open(self):

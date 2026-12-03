@@ -248,7 +248,7 @@ description = "Timeout context manager for asyncio programs"
 optional = true
 python-versions = ">=3.8"
 groups = ["main"]
-markers = "extra == \"blz\" or extra == \"all-radios\""
+markers = "extra == \"all-radios\" or extra == \"blz\""
 files = [
     {file = "async_timeout-5.0.1-py3-none-any.whl", hash = "sha256:39e3809566ff85354557ec2398b55e096c8364bacac9405a7a1fa429e77fe76c"},
     {file = "async_timeout-5.0.1.tar.gz", hash = "sha256:d9321a7a3d5a6a5e187e824d2fa0793ce379a202935782d555d6e9d2735677d3"},
@@ -1263,14 +1263,14 @@ dev = ["Sphinx (>=5.0.2)", "doc8 (>=0.11.2)", "pytest (>=7.0.1)", "pytest-xdist 
 
 [[package]]
 name = "majordom-integration-sdk"
-version = "0.6.0"
+version = "0.6.3"
 description = "Models, protocols, tooling and the runtime for building and running MajorDom integrations."
 optional = false
 python-versions = "<4.0,>=3.13"
 groups = ["main"]
 files = [
-    {file = "majordom_integration_sdk-0.6.0-py3-none-any.whl", hash = "sha256:9bc9b078007184cc80913926e6a244ae6fca48f4a90616c342d77d93a38e0882"},
-    {file = "majordom_integration_sdk-0.6.0.tar.gz", hash = "sha256:17507bc6825abd988c836ea2a695ae00939cd559681827cfcc0bee0e650835ee"},
+    {file = "majordom_integration_sdk-0.6.3-py3-none-any.whl", hash = "sha256:a84a20933053e98af36fc87961a7ab9c924cec2ee85a850b8a93ead8ddf17988"},
+    {file = "majordom_integration_sdk-0.6.3.tar.gz", hash = "sha256:316884903cc6f32d09163c9049c7150053105aab93938022202d331f1209fe9f"},
 ]
 
 [package.dependencies]
@@ -3196,7 +3196,7 @@ description = "A Python library for integrating Bouffalo Lab Zigbee (BLZ) radios
 optional = true
 python-versions = ">=3.8"
 groups = ["main"]
-markers = "extra == \"blz\" or extra == \"all-radios\""
+markers = "extra == \"all-radios\" or extra == \"blz\""
 files = [
     {file = "zigpy_blz-0.1.0-py3-none-any.whl", hash = "sha256:c0b12e0094a8c5cbe7f7ed1d851ae4df348c11e4ebc53c7eee65d1d86f5a6319"},
     {file = "zigpy_blz-0.1.0.tar.gz", hash = "sha256:9c5601159ccb08a76dccb0deac30d4aba1d51447c6fb14311fa12b78ae83c081"},
@@ -3316,4 +3316,4 @@ ziggurat = ["zigpy-ziggurat"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13,<3.14"
-content-hash = "b6030cad28b15c2b10168442848416224e172b1d5335624aed87a924b27a9f2a"
+content-hash = "dc5c72badbea2adf003c6b2719072d3d2d125984b7b550c06bfb3da7750c8571"

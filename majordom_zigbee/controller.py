@@ -78,6 +78,7 @@ from .model import (
     ZBParameterState,
     ZBParameterType,
 )
+from .product import product_identity
 from .radio import ZIGPY_DIALECTS, application_class
 from .zigbee_spec import (
     EVERYDAY_COMMANDS,
@@ -581,6 +582,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         device.integration_data = ZBDeviceIntegrationData(ieee=self._mapper.convert_eui64_to_str(zbdevice.ieee))
         # Manufacturer-provided, read-only description — the ZCL model string.
         device.description = zbdevice.model or None
+        device.product = product_identity(zbdevice)
         # The Hub saves the draft, tells the app the device is connected and then fetches it
         device.available = True
         self._availability[device.physical_id] = True
@@ -648,6 +650,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         log.debug(f"[FETCH] start device={device.physical_id}({zbdevice.model})")
         t0 = asyncio.get_event_loop().time()
         state = ZBDeviceState.model_validate({**device.model_dump(), "parameters": []})
+        state.product = product_identity(zbdevice)  # devices paired before it was known get it too
         try:
             async with asyncio.timeout(_FETCH_TIMEOUT):
                 answered = await self._read_state(state, zbdevice)
@@ -1040,10 +1043,11 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             expected_credentials_options=[CredentialsType.none],
             expiration=None,
             transport=NonEmptyStr("ZIGBEE"),
-            device_manufacturer=None,
+            device_manufacturer=device.manufacturer or None,
             device_name=NonEmptyStr(device.name),
             device_category=None,
             device_icon=None,
+            product=product_identity(device),
         )
         self._majordom_discoveries[physical_id] = discovery
         self._awaiting_zb_discoveries[physical_id] = device

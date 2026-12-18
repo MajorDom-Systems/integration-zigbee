@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -23,12 +24,16 @@ import zigpy.zcl
 import zigpy.zdo.types as zdo_t
 from conftest import DEVICE_ID, PARAM_ATTRIBUTE_ID, PARAM_COMMAND_ID, wait_for
 from majordom_integration_sdk import (
+    CommandRejectedError,
     DeviceIdTakenError,
+    DeviceNotFoundError,
     DeviceUnreachableError,
     Endpoint,
     ImportMode,
     ImportPart,
     ImportSource,
+    IntegrationUnavailableError,
+    InvalidCommandError,
     Peripherals,
 )
 from majordom_integration_sdk.runtime import PeripheralState, Pinned, Runtime, StatusKind
@@ -43,6 +48,7 @@ from zigpy.config import (
     CONF_NWK,
     CONF_NWK_CHANNEL,
 )
+from zigpy.exceptions import DeliveryError
 from zigpy.zcl.clusters.closures import DoorLock, WindowCovering
 from zigpy.zcl.clusters.general import LevelControl, OnOff
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
@@ -53,7 +59,6 @@ from zigpy.zcl.foundation import Status as ZCLStatus
 
 import majordom_zigbee
 from majordom_zigbee import ZigBeeController, ZigpyDriver
-from majordom_zigbee.exceptions import ZBConnectionError
 from majordom_zigbee.listener import ZBAttributeUpdatedListener
 from majordom_zigbee.model import ZBDevice, ZBDeviceIntegrationData, ZBDeviceState, ZBParameter
 from majordom_zigbee.zigbee_spec import MAIN_PARAMETER_BY_CLUSTER
@@ -207,6 +212,96 @@ async def test_sends_an_attribute_write(zigbee):
     await controller.send_command(
         DeviceCommand(device_id=device.id, parameter_id=UUID(PARAM_ATTRIBUTE_ID), value=0), device, parameter
     )
+
+
+async def _send(zigbee, parameter_id, value=None, tamper=None):
+    from majordom_integration_sdk.schemas.command import DeviceCommand
+
+    controller, _output, repository, app = zigbee
+    discovery = await _pair(zigbee)
+    device = await _device(repository, discovery.id)
+    if tamper:
+        tamper(app)
+    parameter = await _param(repository, discovery.id, parameter_id)
+    command = DeviceCommand(device_id=device.id, parameter_id=UUID(parameter_id), value=value)
+    await controller.send_command(command, device, parameter)
+
+
+def _on_off_cluster(app):
+    return app.devices[conftest.MOCK_IEEE].endpoints[1].in_clusters[OnOff.cluster_id]
+
+
+def _patched(monkeypatch, name, replacement):
+    return lambda app: monkeypatch.setattr(_on_off_cluster(app), name, replacement)
+
+
+def _raising(error):
+    async def raise_error(*_args, **_kwargs):
+        raise error
+
+    return raise_error
+
+
+async def test_send_command_while_the_radio_is_down_is_an_unavailable_integration(zigbee):
+    zigbee[0]._application = None
+    with pytest.raises(IntegrationUnavailableError):
+        await _send(zigbee, PARAM_COMMAND_ID)
+
+
+@pytest.mark.parametrize("error", [DeliveryError("no ack"), TimeoutError()])
+async def test_a_command_the_device_never_answers_is_unreachable(zigbee, monkeypatch, error):
+    with pytest.raises(DeviceUnreachableError) as raised:
+        await _send(zigbee, PARAM_COMMAND_ID, tamper=_patched(monkeypatch, "command", _raising(error)))
+    assert raised.value.__cause__ is error
+
+
+@pytest.mark.parametrize("error", [DeliveryError("no ack"), TimeoutError()])
+async def test_an_attribute_write_the_device_never_answers_is_unreachable(zigbee, monkeypatch, error):
+    with pytest.raises(DeviceUnreachableError) as raised:
+        await _send(
+            zigbee, PARAM_ATTRIBUTE_ID, value=0, tamper=_patched(monkeypatch, "write_attributes", _raising(error))
+        )
+    assert raised.value.__cause__ is error
+
+
+@pytest.mark.parametrize("error", [ValueError("out of range"), TypeError("not an int")])
+async def test_a_value_zigpy_cannot_serialise_is_an_invalid_command(zigbee, monkeypatch, error):
+    with pytest.raises(InvalidCommandError) as raised:
+        await _send(
+            zigbee, PARAM_ATTRIBUTE_ID, value="x", tamper=_patched(monkeypatch, "write_attributes", _raising(error))
+        )
+    assert raised.value.__cause__ is error
+
+
+async def test_an_unexpected_error_from_zigpy_is_not_wrapped(zigbee, monkeypatch):
+    with pytest.raises(RuntimeError, match="boom"):
+        await _send(zigbee, PARAM_COMMAND_ID, tamper=_patched(monkeypatch, "command", _raising(RuntimeError("boom"))))
+
+
+async def test_a_failure_status_to_a_command_is_rejected(zigbee, monkeypatch):
+    async def fail(*_args, **_kwargs):
+        return SimpleNamespace(status=ZCLStatus.FAILURE)
+
+    with pytest.raises(CommandRejectedError, match="FAILURE"):
+        await _send(zigbee, PARAM_COMMAND_ID, tamper=_patched(monkeypatch, "command", fail))
+
+
+async def test_a_failure_status_to_an_attribute_write_is_rejected(zigbee, monkeypatch):
+    async def fail(*_args, **_kwargs):
+        return [[SimpleNamespace(attrid=0x4001, status=ZCLStatus.READ_ONLY)]]
+
+    with pytest.raises(CommandRejectedError, match="READ_ONLY"):
+        await _send(zigbee, PARAM_ATTRIBUTE_ID, value=0, tamper=_patched(monkeypatch, "write_attributes", fail))
+
+
+async def test_a_command_to_a_node_the_network_does_not_know_is_not_found(zigbee):
+    with pytest.raises(DeviceNotFoundError):
+        await _send(zigbee, PARAM_COMMAND_ID, tamper=lambda app: app.devices.pop(conftest.MOCK_IEEE))
+
+
+async def test_a_command_without_a_value_for_an_attribute_is_invalid(zigbee):
+    with pytest.raises(InvalidCommandError, match="No value"):
+        await _send(zigbee, PARAM_ATTRIBUTE_ID)
 
 
 async def test_unpairs_a_device(zigbee):
@@ -727,7 +822,7 @@ async def test_a_call_while_the_radio_reconnects_says_so(zigbee, monkeypatch):
     monkeypatch.setattr(ZigBeeController, "RECONNECT_DELAYS", (10,))
     controller.connection_lost(ConnectionResetError("the service in front of it restarted"))
     await wait_for(lambda: controller._application is None)
-    with pytest.raises(ZBConnectionError, match="The Zigbee radio is reconnecting"):
+    with pytest.raises(IntegrationUnavailableError, match="The Zigbee radio is reconnecting"):
         await controller.start_pairing_window(60)
 
 

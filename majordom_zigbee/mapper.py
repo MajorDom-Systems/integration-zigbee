@@ -7,8 +7,6 @@ from majordom_integration_sdk.schemas.parameter import ParameterDataType, Parame
 from zigpy.types import EUI64
 from zigpy.zcl.foundation import DataTypeId, ZCLAttributeAccess
 
-from .exceptions import ZBUnexpectedError
-
 
 class ZigBeeMapper:
     def __init__(
@@ -73,7 +71,7 @@ class ZigBeeMapper:
     def convert_str_to_eui64(self, data: str | None) -> EUI64:
         # Same as device_uuid_from_ieee: the domain field is Optional but must be present here.
         if data is None:
-            raise ZBUnexpectedError("Zigbee device is missing its IEEE address")
+            raise ValueError("Zigbee device is missing its IEEE address")
         return EUI64.convert(data)
 
     def parse_zigbee_attribute_access(self, access) -> ParameterRole:

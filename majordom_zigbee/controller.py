@@ -14,6 +14,8 @@ import zigpy.zcl
 from majordom_integration_sdk import (
     STABLE_RUN,
     AbstractController,
+    CommandRejectedError,
+    DeviceNotFoundError,
     DeviceUnreachableError,
     Endpoint,
     ErrorAction,
@@ -23,6 +25,8 @@ from majordom_integration_sdk import (
     ImportReport,
     ImportSource,
     IntegrationError,
+    IntegrationUnavailableError,
+    InvalidCommandError,
     Need,
     Platform,
 )
@@ -54,7 +58,7 @@ from zigpy.config import (
     CONF_NWK_TX_POWER,
 )
 from zigpy.device import Device as ZPDevice  # ZP - ZigPy
-from zigpy.exceptions import ZigbeeException
+from zigpy.exceptions import DeliveryError, ZigbeeException
 from zigpy.types import EUI64
 from zigpy.zcl.clusters.general import Identify
 from zigpy.zcl.foundation import Status as ZCLStatus
@@ -62,7 +66,6 @@ from zigpy.zcl.foundation import ZCLAttributeAccess, ZCLAttributeDef, ZCLCommand
 
 from majordom_zigbee._serial import port_holder
 
-from .exceptions import ZBConnectionError, ZBOperationError, ZBUnexpectedError
 from .listener import ZBAttributeUpdatedListener
 from .mapper import ZigBeeMapper
 from .model import (
@@ -240,7 +243,7 @@ def _check_zcl_failures(
     """Handle ZCL-level failures from read_attributes or write_attributes.
 
     Registers unsupported attributes on the cluster and logs them at DEBUG.
-    Raises ZBOperationError for any other non-SUCCESS status.
+    Raises CommandRejectedError for any other non-SUCCESS status.
 
     Pass failures as {attr_id: status} (read_attributes) or
     {record.attrid: record.status for record in result[0]} (write_attributes).
@@ -276,7 +279,7 @@ def _check_zcl_failures(
         for attr_id, status in errors.items()
     )
     if raise_errors:
-        raise ZBOperationError(f"{log_prefix} ZCL failures:\n\t{details}")
+        raise CommandRejectedError(f"{log_prefix} ZCL failures:\n\t{details}")
     else:
         log.error(f"{log_prefix} ZCL failures:\n\t{details}")
 
@@ -613,9 +616,9 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
 
         if not (zbdevice := self._application.devices.get(ieee)):
-            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
+            raise DeviceNotFoundError(f"Device {ieee} not found in ZigBee network")
         if not zbdevice.is_initialized:
-            raise ZBUnexpectedError(f"Device {ieee} is not initialized")
+            raise DeviceNotFoundError(f"Device {ieee} is not initialized")
 
         for endpoint in zbdevice.non_zdo_endpoints:
             cluster = endpoint.in_clusters.get(Identify.cluster_id)
@@ -630,7 +633,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
 
         if not (zbdevice := self._application.devices.get(ieee)):
-            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
+            raise DeviceNotFoundError(f"Device {ieee} not found in ZigBee network")
         # The Hub saved it (it fetches only then): paired now, no longer offered
         self._connected_devices[device.physical_id] = zbdevice
         self._awaiting_zb_discoveries.pop(device.physical_id, None)
@@ -886,34 +889,33 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         ieee = self._mapper.convert_str_to_eui64(device.integration_data.ieee)
 
         if not (zbdevice := self._application.devices.get(ieee)):
-            raise ZBUnexpectedError(f"Device {ieee} not found in ZigBee network")
+            raise DeviceNotFoundError(f"Device {ieee} not found in ZigBee network")
         if not (endpoint := zbdevice.endpoints.get(parameter.integration_data.endpoint_id)):
-            raise ZBUnexpectedError(f"Endpoint {parameter.integration_data.endpoint_id} not found")
+            raise InvalidCommandError(f"Endpoint {parameter.integration_data.endpoint_id} not found")
         # endpoints[0] is the device's ZDO; a real parameter always lives on a numbered Endpoint.
         # Narrowing here fixes it for every downstream use (in_clusters, _zb_path, _check_zcl_failures).
         if not isinstance(endpoint, zigpy.endpoint.Endpoint):
-            raise ZBUnexpectedError(
+            raise InvalidCommandError(
                 f"Endpoint {parameter.integration_data.endpoint_id} is the ZDO, not a device endpoint"
             )
         if not (cluster := endpoint.in_clusters.get(parameter.integration_data.cluster_id)):
-            raise ZBUnexpectedError(f"Cluster {parameter.integration_data.cluster_id} not found")
+            raise InvalidCommandError(f"Cluster {parameter.integration_data.cluster_id} not found")
 
         if parameter.integration_data.type is ZBParameterType.attribute:
             if parameter.role != ParameterRole.control:
-                raise ZBUnexpectedError(f"Parameter '{parameter.name}' is not a control parameter")
+                raise InvalidCommandError(f"Parameter '{parameter.name}' is not a control parameter")
             attr_id = parameter.integration_data.attribute_id
             # The relay pre-derives a main-tap's value (bool / cycle / button) before dispatch, so
             # an attribute write just sends it — the cycle logic lives in the relay, not here.
             value = command.value
             if value is None:
-                raise ZBUnexpectedError(f"No value to send for '{parameter.name}'")
+                raise InvalidCommandError(f"No value to send for '{parameter.name}'")
             try:
                 result = await cluster.write_attributes({attr_id: value})
-            except Exception as e:
-                raise ZBConnectionError(
-                    f"[CMD] write_attributes transport error "
-                    f"{_zb_path(device, zbdevice, endpoint, cluster, attr_id, error=e)}"
-                ) from None
+            except (DeliveryError, TimeoutError) as e:
+                raise DeviceUnreachableError(f"Device {device.integration_data.ieee} didn't answer: {e}") from e
+            except (ValueError, TypeError) as e:
+                raise InvalidCommandError(f"Invalid value for '{parameter.name}': {e}") from e
             _check_zcl_failures(
                 {r.attrid: r.status for r in result[0]},
                 cluster,
@@ -926,7 +928,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         else:
             zbcommand = cluster.commands_by_name.get(parameter.name)
             if not zbcommand:
-                raise ZBUnexpectedError(f"Command {parameter.name} not found in cluster")
+                raise InvalidCommandError(f"Command {parameter.name} not found in cluster")
             # A value-less send (e.g. tapping the main parameter) falls back to the arguments this
             # command was set up with as a main parameter — see integration_data.default_arguments.
             arguments = command.value if command.value is not None else parameter.integration_data.default_arguments
@@ -947,14 +949,14 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     result = await cluster.command(zbcommand.id, arguments)
                 else:
                     result = await cluster.command(zbcommand.id)
-            except Exception as e:
-                raise ZBConnectionError(
-                    f"[CMD] command error {_zb_path(device, zbdevice, endpoint, cluster, error=e)}"
-                ) from None
+            except (DeliveryError, TimeoutError) as e:
+                raise DeviceUnreachableError(f"Device {device.integration_data.ieee} didn't answer: {e}") from e
+            except (ValueError, TypeError) as e:
+                raise InvalidCommandError(f"Invalid value for '{parameter.name}': {e}") from e
             # cluster.command returns the DefaultResponse or cluster-specific response;
             # check status field if present (DefaultResponse carries it)
             if hasattr(result, "status") and result.status != ZCLStatus.SUCCESS:
-                raise ZBOperationError(
+                raise CommandRejectedError(
                     f"[CMD] command failure {_zb_path(device, zbdevice, endpoint, cluster)}: "
                     f"status={result.status.name}"
                 )
@@ -1140,10 +1142,10 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         """Listed in the simple descriptor, but the device reported every attribute unsupported."""
         return bool(cluster.attributes) and not cls._readable_attribute_ids(cluster)
 
-    def _not_started(self) -> ZBConnectionError:
+    def _not_started(self) -> IntegrationUnavailableError:
         if self._reconnecting:
-            return ZBConnectionError("The Zigbee radio is reconnecting")
-        return ZBConnectionError("ZigBee application is not started")
+            return IntegrationUnavailableError("The Zigbee radio is reconnecting")
+        return IntegrationUnavailableError("ZigBee application is not started")
 
     # -------------------------------------------------------------------------
     # Thread's channel

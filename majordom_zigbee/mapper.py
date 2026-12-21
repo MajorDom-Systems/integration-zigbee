@@ -1,3 +1,4 @@
+import base64
 from collections.abc import Callable
 from enum import Enum, Flag
 from uuid import UUID
@@ -28,27 +29,32 @@ class ZigBeeMapper:
     def device_uuid_from_ieee(self, ieee: EUI64) -> UUID:
         return self._device_uuid(bytes(ieee.serialize()))
 
-    def normalize_zigbee_value(self, value):
+    def normalize_zigbee_value(self, value: object) -> bool | int | float | str | None:
         """Coerce zigpy wire values to plain python types for the SDK's typed encoder.
 
         zigpy hands attribute values back as its own types — ``t.Bool`` is an int-enum (NOT a
         python bool), enum8/16 and bitmaps are int-enums, ints/floats/strings are subclasses.
         ``ParameterState`` values are pythonic, so coerce zigpys wire types here — the single
-        choke point for both the fetch path and attribute reports.
+        choke point for both the fetch path and attribute reports. The Hub stores them as JSON:
+        the rest (octet strings, EUI64s, lists, structs) becomes base64 of its bytes, the SDK's ``data``.
         """
         if value is None or isinstance(value, bool):
             return value
         if isinstance(value, t.Bool):
             return bool(value)
         if isinstance(value, Enum | Flag):
-            return int(value)  # zigpy ZCL enums/bitmaps are int-based
+            return int(value.value)  # zigpy ZCL enums/bitmaps are int-based
         if isinstance(value, int):
             return int(value)
         if isinstance(value, float):
             return float(value)
         if isinstance(value, str):
             return str(value)
-        return value
+        if isinstance(value, bytes | bytearray):
+            return base64.b64encode(value).decode()  # an octet string's payload
+        if isinstance(value, t.FixedList | t.List | t.LVList | t.Struct):
+            return base64.b64encode(value.serialize()).decode()
+        return str(value)
 
     def attribute_parameter_uuid(self, physical_id: UUID, endpoint_id: int, cluster_id: int, attribute_id: int) -> UUID:
         return self._parameter_uuid(physical_id, f"attribute_{endpoint_id}/{cluster_id}/{attribute_id}")

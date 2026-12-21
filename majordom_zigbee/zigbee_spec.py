@@ -1,6 +1,7 @@
 from typing import Any, NamedTuple
 
 from majordom_integration_sdk.schemas.parameter import ParameterRole, ParameterUnit, ParameterVisibility
+from zigpy.zcl.foundation import DataTypeId, ZCLAttributeDef
 
 from .zigbee_spec_zha import ZHA_ATTRIBUTE_UX
 
@@ -51,6 +52,17 @@ SYSTEM_CLUSTERS: set[int] = {
     0x0019,  # OTA
     0x1000,  # Touchlink
 }
+
+# Green Power's proxy serves the network, not the user: never read (an unanswered read costs a fetch seconds) nor
+# exposed. Routers list it on its own endpoint.
+GREEN_POWER_ENDPOINT = 242
+GREEN_POWER_CLUSTER = 0x0021
+
+
+def is_security_key(attribute: ZCLAttributeDef) -> bool:
+    """A network, link or master key (Commissioning's, Green Power's): never read, reported nor exposed. A quirk may
+    type one as plain octets, so its name counts too."""
+    return attribute.zcl_type == DataTypeId.key128 or attribute.name.endswith("_key")
 
 
 # --- Visibility curation (see docs/device-integration/parameter-ux recipe) ------------

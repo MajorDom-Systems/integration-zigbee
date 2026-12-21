@@ -1,6 +1,7 @@
 """Unit tests driving ZigBeeController directly against the in-memory zigpy stub."""
 
 import asyncio
+import base64
 import functools
 import json
 import threading
@@ -18,6 +19,7 @@ import zhaquirks
 import zigpy.application
 import zigpy.backups
 import zigpy.device
+import zigpy.endpoint
 import zigpy.state as app_state
 import zigpy.types as t
 import zigpy.zcl
@@ -50,16 +52,18 @@ from zigpy.config import (
 )
 from zigpy.exceptions import DeliveryError
 from zigpy.zcl.clusters.closures import DoorLock, WindowCovering
-from zigpy.zcl.clusters.general import LevelControl, OnOff
+from zigpy.zcl.clusters.general import Basic, Commissioning, GreenPowerProxy, LevelControl, OnOff
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
 from zigpy.zcl.clusters.hvac import Fan
 from zigpy.zcl.clusters.lighting import Color
 from zigpy.zcl.clusters.smartenergy import Metering
+from zigpy.zcl.foundation import DataTypeId, ZCLAttributeDef
 from zigpy.zcl.foundation import Status as ZCLStatus
 
 import majordom_zigbee
 from majordom_zigbee import ZigBeeController, ZigpyDriver
 from majordom_zigbee.listener import ZBAttributeUpdatedListener
+from majordom_zigbee.mapper import ZigBeeMapper
 from majordom_zigbee.model import ZBDevice, ZBDeviceIntegrationData, ZBDeviceState, ZBParameter
 from majordom_zigbee.zigbee_spec import MAIN_PARAMETER_BY_CLUSTER
 
@@ -431,18 +435,206 @@ async def test_fetch_resubscribes_only_when_the_subscription_is_gone(zigbee, mon
     subscribe.assert_awaited_once()
 
 
-async def test_fetch_of_a_sleeping_device_is_not_a_failure(zigbee, monkeypatch):
-    controller, output, repository, _app = zigbee
+async def test_fetch_of_a_sleeping_device_lists_its_parameters_and_leaves_it_as_it_was(zigbee, monkeypatch):
+    controller, output, repository, app = zigbee
     discovery = await _pair(zigbee)
     device = await _device(repository, discovery.id)
+    device.available = False  # not heard from for hours
+    app.get_device(conftest.MOCK_IEEE).node_desc.logical_type = zdo_t.LogicalType.EndDevice
+    reads = 0
 
     async def asleep(*_args, **_kwargs):
+        nonlocal reads
+        reads += 1
         raise TimeoutError
 
     monkeypatch.setattr(zigpy.zcl.Cluster, "read_attributes", asleep)
     output.events.clear()
-    assert await controller.fetch(device) is None  # the Hub keeps what it has
+    state = await controller.fetch(device)
+
+    assert state is not None and not state.available  # it said nothing: as it was
+    async with repository.session() as repo:
+        paired = await repo.state(physical_id=discovery.id, as_=ZBDeviceState)
+    assert state.parameters_dict.keys() == paired.parameters_dict.keys()  # from the interview
+    assert all(p.value is None for p in state.parameters)  # unread: the Hub keeps the values it has
+    assert reads == 1  # an end device that left a read unanswered is asleep: not asked again
     assert output.events == []
+
+
+def _hub_json(state: ZBDeviceState) -> str:
+    """The Hub's save of a read device: a python-mode dump, sets as lists, UUIDs as text, anything else raises."""
+
+    def default(value: object) -> object:
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, set):
+            return list(value)
+        raise TypeError(f"{type(value).__name__} is not JSON")
+
+    return json.dumps(state.model_dump(), default=default)
+
+
+_PRODUCT_CODE = b"\x01\xffE27"  # Basic.product_code: an octet string
+
+
+async def test_a_byte_string_attribute_reaches_the_hub_as_base64(zigbee, monkeypatch):
+    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [Basic.cluster_id, OnOff.cluster_id])
+    controller, output, repository, app = zigbee
+    discovery = await _pair(zigbee)
+    device = await _device(repository, discovery.id)
+    product_code = Basic.AttributeDefs.product_code.id
+    parameter_id = controller._mapper.attribute_parameter_uuid(discovery.id, 1, Basic.cluster_id, product_code)
+
+    async def read_attributes(cluster: zigpy.zcl.Cluster, attributes: list[int], **_kwargs):
+        if cluster.cluster_id == Basic.cluster_id and product_code in attributes:
+            return {product_code: t.LVBytes(_PRODUCT_CODE)}, {}
+        return {}, {}
+
+    monkeypatch.setattr(zigpy.zcl.Cluster, "read_attributes", read_attributes)
+    state = await controller.fetch(device)
+
+    assert state is not None
+    _hub_json(state)  # one value the Hub can't encode loses every parameter of the device
+    assert state.parameters_dict[parameter_id].value == base64.b64encode(_PRODUCT_CODE).decode()  # `data` is base64
+    output.events.clear()
+    basic = app.get_device(conftest.MOCK_IEEE).endpoints[1].in_clusters[Basic.cluster_id]
+    basic._update_attribute(product_code, t.LVBytes(_PRODUCT_CODE))  # a report
+    await wait_for(lambda: bool(output.events))
+    assert [event.value for event in output.events] == [base64.b64encode(_PRODUCT_CODE).decode()]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        t.LVBytes(_PRODUCT_CODE),
+        _PRODUCT_CODE,
+        t.EUI64.convert("00:11:22:33:44:55:66:77"),
+        t.LVList[t.uint8_t, t.uint8_t]([1, 2]),
+        t.TimeOfDay(hours=1, minutes=2, seconds=3, hundredths=4),
+        t.Bool.true,
+        t.uint16_t(7),
+        t.Single(1.5),
+        t.CharacterString("lumi.sensor_magnet.aq2"),
+        None,
+    ],
+)
+def test_every_value_zigpy_hands_over_becomes_plain_json(value):
+    normalized = ZigBeeMapper(lambda _: uuid4(), lambda *_: uuid4()).normalize_zigbee_value(value)
+    assert type(normalized) in {bool, int, float, str, type(None)}
+    json.dumps(normalized)
+
+
+def _never_answers_level_control(on_off: bool = True):
+    async def read_attributes(cluster: zigpy.zcl.Cluster, attributes: list[int], **_kwargs):
+        if cluster.cluster_id == LevelControl.cluster_id:
+            await asyncio.Event().wait()
+        if OnOff.AttributeDefs.on_off.id in attributes:
+            return {OnOff.AttributeDefs.on_off.id: t.Bool(on_off)}, {}
+        return {}, {}
+
+    return read_attributes
+
+
+@pytest.mark.parametrize(("budget", "read_timeout"), [(0.5, 30), (30, 0.2)], ids=["fetch-budget", "read-timeout"])
+async def test_a_fetch_keeps_what_was_read_in_its_time(zigbee, monkeypatch, budget, read_timeout):
+    """The Hub gives a fetch 30 s: LevelControl never answers, what OnOff read is kept in time."""
+    controller, _output, repository, _app = zigbee
+    discovery = await _pair(zigbee)
+    device = await _device(repository, discovery.id)
+    mapper = controller._mapper
+    on_off = mapper.attribute_parameter_uuid(discovery.id, 1, OnOff.cluster_id, OnOff.AttributeDefs.on_off.id)
+    level = mapper.attribute_parameter_uuid(
+        discovery.id, 1, LevelControl.cluster_id, LevelControl.AttributeDefs.current_level.id
+    )
+    monkeypatch.setattr(majordom_zigbee.controller, "_FETCH_BUDGET", budget, raising=False)
+    monkeypatch.setattr(majordom_zigbee.controller, "_READ_TIMEOUT", read_timeout, raising=False)
+    monkeypatch.setattr(zigpy.zcl.Cluster, "read_attributes", _never_answers_level_control())
+
+    started = time.monotonic()
+    async with asyncio.timeout(5):
+        state = await controller.fetch(device)
+
+    assert time.monotonic() - started < min(budget, read_timeout) + 0.5
+    assert state is not None and state.available
+    assert state.parameters_dict[on_off].value is True
+    assert state.parameters_dict[level].value is None  # listed, unread: the Hub keeps its last value
+
+
+def _with_green_power(app: zigpy.application.ControllerApplication):
+    """A router's Green Power proxy endpoint, as IKEA bulbs list it."""
+    endpoint = app.get_device(conftest.MOCK_IEEE).add_endpoint(242)
+    endpoint.status = zigpy.endpoint.Status.ZDO_INIT
+    endpoint.profile_id = 0xA1E0
+    endpoint.add_input_cluster(GreenPowerProxy.cluster_id)
+
+
+async def test_green_power_is_never_read_nor_exposed(zigbee, monkeypatch):
+    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [OnOff.cluster_id, GreenPowerProxy.cluster_id])
+    controller, output, repository, app = zigbee
+    read: list[tuple[int, int]] = []
+
+    async def read_attributes(cluster: zigpy.zcl.Cluster, attributes: list[int], **_kwargs):
+        read.append((cluster.endpoint.endpoint_id, cluster.cluster_id))
+        return {}, {}
+
+    monkeypatch.setattr(zigpy.zcl.Cluster, "read_attributes", read_attributes)
+    discovery = await _discover(controller, output)
+    _with_green_power(app)
+    state = await _pair_as_the_hub(controller, output, repository, discovery)
+
+    assert read and all(cluster_id != GreenPowerProxy.cluster_id and ep != 242 for ep, cluster_id in read)
+    assert {(p.integration_data.endpoint_id, p.integration_data.cluster_id) for p in state.parameters} == {
+        (1, OnOff.cluster_id)
+    }
+
+
+def _is_key(attribute: ZCLAttributeDef) -> bool:
+    return attribute.zcl_type == DataTypeId.key128 or attribute.name.endswith("_key")
+
+
+# Every standard cluster with a security key among its attributes: Commissioning's network and link keys, Green
+# Power's link key, and whatever zigpy adds later
+_KEY_CLUSTERS = sorted(
+    cluster.cluster_id
+    for cluster in zigpy.zcl.Cluster._registry.values()
+    if any(_is_key(attribute) for attribute in cluster.attributes.values())
+)
+
+
+async def test_security_keys_are_never_read_reported_nor_exposed(zigbee, monkeypatch):
+    assert {Commissioning.cluster_id, GreenPowerProxy.cluster_id} <= set(_KEY_CLUSTERS)
+    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [OnOff.cluster_id, *_KEY_CLUSTERS])
+    controller, output, repository, app = zigbee
+    requested: list[ZCLAttributeDef] = []
+
+    async def read_attributes(cluster: zigpy.zcl.Cluster, attributes: list[int], **_kwargs):
+        requested.extend(cluster.attributes[attribute_id] for attribute_id in attributes)
+        return {attribute_id: b"\x00" * 16 for attribute_id in attributes}, {}
+
+    monkeypatch.setattr(zigpy.zcl.Cluster, "read_attributes", read_attributes)
+    discovery = await _pair(zigbee)
+    async with repository.session() as repo:
+        parameters = (await repo.state(physical_id=discovery.id, as_=ZBDeviceState)).parameters
+
+    assert requested and not [attribute.name for attribute in requested if _is_key(attribute)]
+    keys = {
+        controller._mapper.attribute_parameter_uuid(discovery.id, 1, cluster_id, attribute.id)
+        for cluster_id in _KEY_CLUSTERS
+        for attribute in zigpy.zcl.Cluster._registry[cluster_id].attributes.values()
+        if _is_key(attribute)
+    }
+    assert keys and not keys & {p.id for p in parameters}
+    output.events.clear()
+    commissioning = app.get_device(conftest.MOCK_IEEE).endpoints[1].in_clusters[Commissioning.cluster_id]
+    commissioning._update_attribute(
+        Commissioning.AttributeDefs.network_key.id, t.KeyData.convert(":".join(["00"] * 16))
+    )
+    _flip_the_switch(app)
+    await wait_for(lambda: bool(output.events))
+    await asyncio.sleep(0.05)
+    assert [event.parameter_id for event in output.events] == [
+        controller._mapper.attribute_parameter_uuid(discovery.id, 1, OnOff.cluster_id, OnOff.AttributeDefs.on_off.id)
+    ]
 
 
 async def _restart_with_the_device_last_seen(zigbee, monkeypatch, hours_ago: float | None, *, mains: bool = False):

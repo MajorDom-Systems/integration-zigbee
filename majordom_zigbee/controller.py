@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import time
 from collections.abc import Collection, Coroutine
 from enum import Enum
@@ -81,6 +82,8 @@ from .model import (
 from .radio import ZIGPY_DIALECTS, application_class
 from .zigbee_spec import (
     EVERYDAY_COMMANDS,
+    GREEN_POWER_CLUSTER,
+    GREEN_POWER_ENDPOINT,
     MAIN_PARAMETER_BY_CLUSTER,
     SYSTEM_CLUSTERS,
     MainParameterSpec,
@@ -88,6 +91,7 @@ from .zigbee_spec import (
     classify_attribute,
     get_min_step,
     get_unit,
+    is_security_key,
     resolve_metadata_bounds,
     unit_from_zha,
 )
@@ -99,8 +103,10 @@ log = logging.getLogger(__name__)
 # In practice, reading too many attributes at once keeps the serial line busy
 # long enough to trigger NCP ACK timeouts.
 _MAX_ATTRS_PER_REQUEST = 25
-# Upper bound of one fetch: a sleeping device answers nothing, each cluster read then waits out its own timeout
-_FETCH_TIMEOUT = 60
+# The Hub gives a fetch 30 s: a cluster not read by then is mapped from zigpy's cache, its value left to the Hub
+_FETCH_BUDGET = 20
+# One read request, zigpy's retries included: 3 tries of 2 s for a router, of 28 s for an end device whatever it's told
+_READ_TIMEOUT = 7
 _NETWORK = "network"  # the import part of a coordinator backup
 _CONTROL_TIMEOUT = 330  # seconds a radio service may take to form or restore a network (it allows itself 300)
 
@@ -218,6 +224,13 @@ def _zb_path(
             f"{glue.join(f'{a}({n})' if n else str(a) for a, n in zip(attr_ids, names, strict=False))}"
         )
     return " ".join(parts)
+
+
+def _server_clusters(endpoint: zigpy.endpoint.Endpoint) -> list[zigpy.zcl.Cluster]:
+    """The endpoint's server (input) clusters the Hub sees: all but Green Power's proxy."""
+    if endpoint.endpoint_id == GREEN_POWER_ENDPOINT:
+        return []
+    return [cluster for cluster in endpoint.in_clusters.values() if cluster.cluster_id != GREEN_POWER_CLUSTER]
 
 
 def _device_config(link: Endpoint) -> dict[str, Any]:
@@ -648,50 +661,55 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         log.debug(f"[FETCH] start device={device.physical_id}({zbdevice.model})")
         t0 = asyncio.get_event_loop().time()
         state = ZBDeviceState.model_validate({**device.model_dump(), "parameters": []})
-        try:
-            async with asyncio.timeout(_FETCH_TIMEOUT):
-                answered = await self._read_state(state, zbdevice)
-        except TimeoutError:
-            log.warning(f"[FETCH] device={device.physical_id}({zbdevice.model}) took over {_FETCH_TIMEOUT}s")
-            return None
-        if not answered:
-            log.debug(f"[FETCH] device={device.physical_id}({zbdevice.model}) did not answer")
-            return None
-
+        answered = await self._read_state(state, zbdevice, deadline=t0 + _FETCH_BUDGET)
         duration = asyncio.get_event_loop().time() - t0
+        if not answered:  # its parameters as the interview found them, whether it answers as it was
+            log.debug(f"[FETCH] device={device.physical_id}({zbdevice.model}) did not answer")
+            return state
         log.debug(f"[FETCH] done device={device.physical_id}({zbdevice.model}) duration={duration:.2f}s")
         state.available = True
         return state
 
-    async def _read_state(self, device: ZBDeviceState, zbdevice: ZPDevice) -> bool:
-        """Maps the node's parameters into ``device`` with their current values. False when it answered nothing."""
+    async def _read_state(self, device: ZBDeviceState, zbdevice: ZPDevice, deadline: float) -> bool:
+        """Maps the node's parameters into ``device`` with the values it read by ``deadline`` (loop time), the rest
+        from zigpy's cache. False when it answered nothing."""
         parameters: list[ParameterState[ZBParameterIntegrationData]] = list()
         answered = False
+        # An end device that left a read unanswered is asleep: the next reads would wait out their timeouts too
+        asleep = False
+        is_end_device = zbdevice.node_desc is None or zbdevice.node_desc.is_end_device  # zigpy's own test
         # v2 QuirkBuilder entity judgment for this device (empty for non-quirked devices).
         quirk_ux = quirk_ux_map(zbdevice)
         for endpoint in zbdevice.non_zdo_endpoints:
             # Only server (input) clusters: output clusters are client-side, so their attributes
             # live on the remote and fetch/send_command never reach them.
-            for cluster in endpoint.in_clusters.values():
+            for cluster in _server_clusters(endpoint):
                 # Probe before mapping: a simple descriptor often lists clusters the firmware
                 # doesn't implement (e.g. Tuya relays with Metering/ElectricalMeasurement). The
                 # read marks unsupported attributes, so only what the device has gets exposed.
-                attr_values = await self._read_cluster_attributes(
-                    device,
-                    zbdevice,
-                    endpoint,
-                    cluster,
-                    self._readable_attribute_ids(cluster),
-                    log_prefix="[FETCH]",
-                    timeout=2,
-                )
+                attr_values = None
+                if asleep or asyncio.get_running_loop().time() >= deadline:
+                    reason = "asleep" if asleep else "out of time"
+                    log.debug(f"[FETCH] not read, {reason}: {_zb_path(endpoint=endpoint, cluster=cluster)}")
+                else:
+                    attr_values = await self._read_cluster_attributes(
+                        device,
+                        zbdevice,
+                        endpoint,
+                        cluster,
+                        self._readable_attribute_ids(cluster),
+                        log_prefix="[FETCH]",
+                        timeout=2,
+                        deadline=deadline,
+                    )
+                    asleep = attr_values is None and is_end_device
                 answered = answered or attr_values is not None
                 attr_values = attr_values or {}
                 if self._is_unimplemented(cluster):
                     log.debug(f"[FETCH] skipping unimplemented {_zb_path(endpoint=endpoint, cluster=cluster)}")
                     continue
                 for attribute_id, attribute in cluster.attributes.items():
-                    if cluster.is_attribute_unsupported(attribute_id):
+                    if cluster.is_attribute_unsupported(attribute_id) or is_security_key(attribute):
                         continue
 
                     # unanswered: the last value zigpy cached
@@ -879,7 +897,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         return answered or not any(
             self._readable_attribute_ids(cluster)
             for endpoint in zbdevice.non_zdo_endpoints
-            for cluster in endpoint.in_clusters.values()
+            for cluster in _server_clusters(endpoint)
         )
 
     async def send_command(self, command: DeviceCommand, device: ZBDevice, parameter: ZBParameter):
@@ -1090,8 +1108,11 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         only_cache: bool = False,
         log_prefix: str = "[READ]",
         timeout: float | None = None,
+        deadline: float = math.inf,
     ) -> dict[int, object] | None:
-        """The values read; None when the device answered no request."""
+        """The values read, each request cut at ``_READ_TIMEOUT`` or ``deadline`` (loop time); None when the device
+        answered no request."""
+        loop = asyncio.get_running_loop()
         attr_values: dict[int, object] = {}
         replied = False
         chunks = [ids[i : i + _MAX_ATTRS_PER_REQUEST] for i in range(0, len(ids), _MAX_ATTRS_PER_REQUEST)]
@@ -1099,9 +1120,10 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             try:
                 # read_attributes accepts attribute names/ids/defs; we only pass ids, and list
                 # invariance is the only reason the plain list[int] doesn't fit the wider param type.
-                values, failures = await cluster.read_attributes(
-                    cast("list[int | str | ZCLAttributeDef]", chunk), only_cache=only_cache, timeout=timeout
-                )
+                async with asyncio.timeout_at(min(loop.time() + _READ_TIMEOUT, deadline)):
+                    values, failures = await cluster.read_attributes(
+                        cast("list[int | str | ZCLAttributeDef]", chunk), only_cache=only_cache, timeout=timeout
+                    )
             except TimeoutError as e:
                 log_level = log.error if cluster.cluster_id in MAIN_PARAMETER_BY_CLUSTER else log.warning
                 # A listed but unanswered optional cluster (e.g. Metering on a Tuya relay): the
@@ -1135,7 +1157,11 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
 
     @staticmethod
     def _readable_attribute_ids(cluster: zigpy.zcl.Cluster) -> list[int]:
-        return [attr_id for attr_id in cluster.attributes if not cluster.is_attribute_unsupported(attr_id)]
+        return [
+            attr_id
+            for attr_id, attribute in cluster.attributes.items()
+            if not cluster.is_attribute_unsupported(attr_id) and not is_security_key(attribute)
+        ]
 
     @classmethod
     def _is_unimplemented(cls, cluster: zigpy.zcl.Cluster) -> bool:
@@ -1222,7 +1248,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
     def _is_subscribed(self, physical_id: UUID, device: ZPDevice) -> bool:
         subscribed = {id(cluster) for cluster, _ in self._subscriptions.get(physical_id, [])}
         return subscribed == {
-            id(cluster) for endpoint in device.non_zdo_endpoints for cluster in endpoint.in_clusters.values()
+            id(cluster) for endpoint in device.non_zdo_endpoints for cluster in _server_clusters(endpoint)
         }
 
     async def _subscribe(self, physical_id: UUID, device: ZPDevice):
@@ -1231,7 +1257,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             cluster.remove_listener(listener)
         subscriptions = self._subscriptions[physical_id] = []
         for endpoint in device.non_zdo_endpoints:
-            for cluster in endpoint.in_clusters.values():
+            for cluster in _server_clusters(endpoint):
                 listener = ZBAttributeUpdatedListener(self, physical_id, cluster)
                 cluster.add_listener(listener)
                 subscriptions.append((cluster, listener))

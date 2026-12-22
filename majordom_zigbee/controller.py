@@ -569,6 +569,12 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         log.debug(f"[PERMIT-JOIN] opening for {duration_sec}s")
         await self._application.permit(duration_sec)
 
+    async def stop_pairing_window(self):
+        if not self._application:
+            raise self._not_started()
+        log.debug("[PERMIT-JOIN] closing")
+        await self._application.permit(0)
+
     async def pair_device(
         self, discovery: Discovery, draft: ZBDeviceState, credentials: ProvidedCredentials | None
     ) -> ZBDeviceState:  # Break down into submethods

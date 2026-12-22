@@ -77,6 +77,16 @@ async def test_discovers_joining_device(zigbee):
     assert UUID(DEVICE_ID) in controller.discoveries
 
 
+async def test_the_pairing_window_closes_early(zigbee):
+    # permit-join for 0 seconds ends it on the coordinator and on every router the window was broadcast to
+    controller, _output, _repo, app = zigbee
+    app.permit = AsyncMock()
+
+    await controller.stop_pairing_window()
+
+    app.permit.assert_awaited_once_with(0)
+
+
 async def _discover(controller, output):
     await controller.start_pairing_window(5)
     await wait_for(lambda: bool(output.received_discoveries))

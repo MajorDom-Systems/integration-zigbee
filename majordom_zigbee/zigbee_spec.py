@@ -1,8 +1,113 @@
 from typing import Any, NamedTuple
 
+from majordom_integration_sdk.schemas.device import DeviceCategory
 from majordom_integration_sdk.schemas.parameter import ParameterRole, ParameterUnit, ParameterVisibility
+from zigpy.profiles import zha, zll
+from zigpy.zcl.clusters.security import IasZone
 
 from .zigbee_spec_zha import ZHA_ATTRIBUTE_UX
+
+# A device type's category, by its profile. Not here: IAS_ZONE, which its zone type tells; outputs, outlets and plugs,
+# since what they drive may be a garage door: with no category the app tells it by the name
+CATEGORIES: dict[int, dict[int, DeviceCategory]] = {
+    zha.PROFILE_ID: {
+        zha.DeviceType.ON_OFF_LIGHT: DeviceCategory.light,
+        zha.DeviceType.DIMMABLE_LIGHT: DeviceCategory.light,
+        zha.DeviceType.COLOR_DIMMABLE_LIGHT: DeviceCategory.light,
+        zha.DeviceType.ON_OFF_LIGHT_SWITCH: DeviceCategory.light,
+        zha.DeviceType.DIMMER_SWITCH: DeviceCategory.light,
+        zha.DeviceType.COLOR_DIMMER_SWITCH: DeviceCategory.light,
+        zha.DeviceType.ON_OFF_BALLAST: DeviceCategory.light,
+        zha.DeviceType.DIMMABLE_BALLAST: DeviceCategory.light,
+        zha.DeviceType.COLOR_TEMPERATURE_LIGHT: DeviceCategory.light,
+        zha.DeviceType.EXTENDED_COLOR_LIGHT: DeviceCategory.light,
+        zha.DeviceType.HEATING_COOLING_UNIT: DeviceCategory.climate,
+        zha.DeviceType.THERMOSTAT: DeviceCategory.climate,
+        zha.DeviceType.TEMPERATURE_SENSOR: DeviceCategory.climate,
+        zha.DeviceType.MINI_SPLIT_AC: DeviceCategory.climate,
+        zha.DeviceType.DOOR_LOCK: DeviceCategory.security,
+        zha.DeviceType.DOOR_LOCK_CONTROLLER: DeviceCategory.security,
+        zha.DeviceType.SHADE: DeviceCategory.security,
+        zha.DeviceType.SHADE_CONTROLLER: DeviceCategory.security,
+        zha.DeviceType.WINDOW_COVERING_DEVICE: DeviceCategory.security,
+        zha.DeviceType.WINDOW_COVERING_CONTROLLER: DeviceCategory.security,
+        zha.DeviceType.IAS_CONTROL: DeviceCategory.security,
+        zha.DeviceType.IAS_ANCILLARY_CONTROL: DeviceCategory.security,
+        zha.DeviceType.IAS_WARNING_DEVICE: DeviceCategory.security,
+        zha.DeviceType.SIMPLE_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.LIGHT_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.OCCUPANCY_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.LIGHT_LEVEL_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.PRESSURE_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.FLOW_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.ON_OFF_SENSOR: DeviceCategory.sensors,
+        zha.DeviceType.ON_OFF_SWITCH: DeviceCategory.other,
+        zha.DeviceType.LEVEL_CONTROL_SWITCH: DeviceCategory.other,
+        zha.DeviceType.SCENE_SELECTOR: DeviceCategory.other,
+        zha.DeviceType.CONFIGURATION_TOOL: DeviceCategory.other,
+        zha.DeviceType.REMOTE_CONTROL: DeviceCategory.other,
+        zha.DeviceType.COMBINED_INTERFACE: DeviceCategory.other,
+        zha.DeviceType.RANGE_EXTENDER: DeviceCategory.other,
+        zha.DeviceType.CONSUMPTION_AWARENESS_DEVICE: DeviceCategory.other,
+        zha.DeviceType.HOME_GATEWAY: DeviceCategory.other,
+        zha.DeviceType.WHITE_GOODS: DeviceCategory.other,
+        zha.DeviceType.METER_INTERFACE: DeviceCategory.other,
+        zha.DeviceType.PUMP: DeviceCategory.other,
+        zha.DeviceType.PUMP_CONTROLLER: DeviceCategory.other,
+        zha.DeviceType.COLOR_CONTROLLER: DeviceCategory.other,
+        zha.DeviceType.COLOR_SCENE_CONTROLLER: DeviceCategory.other,
+        zha.DeviceType.NON_COLOR_CONTROLLER: DeviceCategory.other,
+        zha.DeviceType.NON_COLOR_SCENE_CONTROLLER: DeviceCategory.other,
+        zha.DeviceType.CONTROL_BRIDGE: DeviceCategory.other,
+    },
+    zll.PROFILE_ID: {
+        zll.DeviceType.ON_OFF_LIGHT: DeviceCategory.light,
+        zll.DeviceType.DIMMABLE_LIGHT: DeviceCategory.light,
+        zll.DeviceType.COLOR_LIGHT: DeviceCategory.light,
+        zll.DeviceType.EXTENDED_COLOR_LIGHT: DeviceCategory.light,
+        zll.DeviceType.COLOR_TEMPERATURE_LIGHT: DeviceCategory.light,
+        zll.DeviceType.ON_OFF_SENSOR: DeviceCategory.sensors,
+        zll.DeviceType.COLOR_CONTROLLER: DeviceCategory.other,
+        zll.DeviceType.COLOR_SCENE_CONTROLLER: DeviceCategory.other,
+        zll.DeviceType.CONTROLLER: DeviceCategory.other,
+        zll.DeviceType.SCENE_CONTROLLER: DeviceCategory.other,
+        zll.DeviceType.CONTROL_BRIDGE: DeviceCategory.other,
+    },
+}
+
+# What an IAS zone detects; the types missing say nothing of it
+CATEGORIES_BY_ZONE_TYPE: dict[int, DeviceCategory] = {
+    IasZone.ZoneType.Standard_CIE: DeviceCategory.security,
+    IasZone.ZoneType.Motion_Sensor: DeviceCategory.sensors,
+    IasZone.ZoneType.Contact_Switch: DeviceCategory.security,
+    IasZone.ZoneType.Fire_Sensor: DeviceCategory.fire_protection,
+    IasZone.ZoneType.Water_Sensor: DeviceCategory.leak_protection,
+    IasZone.ZoneType.Carbon_Monoxide_Sensor: DeviceCategory.fire_protection,
+    IasZone.ZoneType.Personal_Emergency_Device: DeviceCategory.security,
+    IasZone.ZoneType.Vibration_Movement_Sensor: DeviceCategory.sensors,
+    IasZone.ZoneType.Remote_Control: DeviceCategory.security,
+    IasZone.ZoneType.Key_Fob: DeviceCategory.security,
+    IasZone.ZoneType.Key_Pad: DeviceCategory.security,
+    IasZone.ZoneType.Standard_Warning_Device: DeviceCategory.security,
+    IasZone.ZoneType.Glass_Break_Sensor: DeviceCategory.security,
+    IasZone.ZoneType.Security_Repeater: DeviceCategory.security,
+}
+
+# What a server cluster adds to the device type, the main function first. Not here: IasWd, many smoke alarms' siren
+CATEGORIES_BY_CLUSTER: dict[int, DeviceCategory] = {
+    0x0101: DeviceCategory.security,  # DoorLock
+    0x0102: DeviceCategory.security,  # WindowCovering
+    0x0300: DeviceCategory.light,  # Color
+    0x0201: DeviceCategory.climate,  # Thermostat
+    0x0202: DeviceCategory.climate,  # Fan
+    0x0406: DeviceCategory.sensors,  # OccupancySensing
+    0x0402: DeviceCategory.climate,  # TemperatureMeasurement
+    0x0405: DeviceCategory.climate,  # RelativeHumidity
+    0x0400: DeviceCategory.sensors,  # IlluminanceMeasurement
+}
+
+# Tuya's own cluster: a device talking over it often calls itself a smart plug, whatever it is
+TUYA_CLUSTER = 0xEF00
 
 
 class MainParameterSpec(NamedTuple):

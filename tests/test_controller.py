@@ -49,11 +49,13 @@ from zigpy.config import (
     CONF_NWK_CHANNEL,
 )
 from zigpy.exceptions import DeliveryError
+from zigpy.profiles import zha, zll
 from zigpy.zcl.clusters.closures import DoorLock, WindowCovering
 from zigpy.zcl.clusters.general import LevelControl, OnOff
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
 from zigpy.zcl.clusters.hvac import Fan
 from zigpy.zcl.clusters.lighting import Color
+from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.clusters.smartenergy import Metering
 from zigpy.zcl.foundation import Status as ZCLStatus
 
@@ -61,7 +63,7 @@ import majordom_zigbee
 from majordom_zigbee import ZigBeeController, ZigpyDriver
 from majordom_zigbee.listener import ZBAttributeUpdatedListener
 from majordom_zigbee.model import ZBDevice, ZBDeviceIntegrationData, ZBDeviceState, ZBParameter
-from majordom_zigbee.zigbee_spec import MAIN_PARAMETER_BY_CLUSTER
+from majordom_zigbee.zigbee_spec import CATEGORIES, MAIN_PARAMETER_BY_CLUSTER
 
 _NO_RADIO = patch("bellows.zigbee.application.ControllerApplication.new", side_effect=OSError("no radio"))
 
@@ -75,6 +77,77 @@ async def test_discovers_joining_device(zigbee):
     assert str(discovery.id) == DEVICE_ID
     assert discovery.integration == "zigbee"
     assert UUID(DEVICE_ID) in controller.discoveries
+
+
+@pytest.mark.parametrize(
+    "device_type, clusters, zone_type, category",
+    [
+        (zha.DeviceType.ON_OFF_LIGHT, [6, 8], None, "light"),
+        (zha.DeviceType.DOOR_LOCK, [], None, "security"),
+        (zha.DeviceType.ON_OFF_OUTPUT, [6, 0x0101], None, "security"),  # a lock by its cluster only
+        (zha.DeviceType.WINDOW_COVERING_DEVICE, [0x0102], None, "security"),
+        (zha.DeviceType.SMART_PLUG, [6], None, None),  # what it drives may be a garage door
+        (zha.DeviceType.ON_OFF_OUTPUT, [6], None, None),
+        (zha.DeviceType.ON_OFF_PLUG_IN_UNIT, [6, 0x0300], None, "light"),
+        (zha.DeviceType.ON_OFF_SWITCH, [], None, "other"),  # type 0
+        (zha.DeviceType.OCCUPANCY_SENSOR, [0x0406, 0x0402], None, "sensors"),
+        (0x7777, [0x0402], None, "climate"),
+        (0x7777, [6], None, None),
+        (None, [], None, None),
+        (zha.DeviceType.IAS_ZONE, [0x0500], IasZone.ZoneType.Motion_Sensor, "sensors"),
+        (zha.DeviceType.IAS_ZONE, [0x0500, 0x0402], IasZone.ZoneType.Contact_Switch, "security"),
+        (zha.DeviceType.IAS_ZONE, [0x0500, 0x0502], IasZone.ZoneType.Fire_Sensor, "fire_protection"),  # with a siren
+        (zha.DeviceType.IAS_ZONE, [0x0500], IasZone.ZoneType.Water_Sensor, "leak_protection"),
+        (zha.DeviceType.IAS_ZONE, [0x0500, 0x0402], None, None),  # maybe a door's contact: not read yet
+        (zha.DeviceType.SMART_PLUG, [0xEF00], None, None),  # Tuya: may be a lock or a thermostat
+        (zha.DeviceType.SMART_PLUG, [0xEF00, 0x0101], None, "security"),
+    ],
+)
+async def test_offers_a_device_under_its_category(
+    zigbee, device_type: int | None, clusters: list[int], zone_type: int | None, category: str | None
+):
+    controller, output, _repo, app = zigbee
+    device = app.add_device(nwk=conftest.MOCK_NWK, ieee=conftest.MOCK_IEEE)
+    endpoint = device.add_endpoint(1)
+    endpoint.profile_id, endpoint.device_type = zha.PROFILE_ID, device_type
+    for cluster in clusters:
+        endpoint.add_input_cluster(cluster)
+    if zone_type is not None:
+        endpoint.in_clusters[IasZone.cluster_id].update_attribute(IasZone.AttributeDefs.zone_type.id, zone_type)
+
+    controller.device_initialized(device)
+
+    await wait_for(lambda: bool(output.received_discoveries))
+    assert output.received_discoveries[-1].device_category == category
+
+
+async def test_a_relay_with_a_button_is_offered_without_a_category(zigbee):
+    controller, output, _repo, app = zigbee
+    device = app.add_device(nwk=conftest.MOCK_NWK, ieee=conftest.MOCK_IEEE)
+    for id, device_type in enumerate([zha.DeviceType.ON_OFF_OUTPUT, zha.DeviceType.ON_OFF_SWITCH], start=1):
+        endpoint = device.add_endpoint(id)
+        endpoint.profile_id, endpoint.device_type = zha.PROFILE_ID, device_type
+
+    controller.device_initialized(device)
+
+    await wait_for(lambda: bool(output.received_discoveries))
+    assert output.received_discoveries[-1].device_category is None
+
+
+def test_every_device_type_has_a_category_but_a_zone_and_what_only_switches_a_load():
+    assert set(zha.DeviceType) - CATEGORIES[zha.PROFILE_ID].keys() == {
+        zha.DeviceType.IAS_ZONE,
+        zha.DeviceType.ON_OFF_OUTPUT,
+        zha.DeviceType.LEVEL_CONTROLLABLE_OUTPUT,
+        zha.DeviceType.MAIN_POWER_OUTLET,
+        zha.DeviceType.SMART_PLUG,
+        zha.DeviceType.ON_OFF_PLUG_IN_UNIT,
+        zha.DeviceType.DIMMABLE_PLUG_IN_UNIT,
+    }
+    assert set(zll.DeviceType) - CATEGORIES[zll.PROFILE_ID].keys() == {
+        zll.DeviceType.ON_OFF_PLUGIN_UNIT,
+        zll.DeviceType.DIMMABLE_PLUGIN_UNIT,
+    }
 
 
 async def _discover(controller, output):

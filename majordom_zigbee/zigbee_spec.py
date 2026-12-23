@@ -7,7 +7,8 @@ from zigpy.zcl.clusters.security import IasZone
 
 from .zigbee_spec_zha import ZHA_ATTRIBUTE_UX
 
-# A device type's category, by its profile
+# A device type's category, by its profile. Not here: IAS_ZONE, which its zone type tells; outputs, outlets and plugs,
+# since what they drive may be a garage door: with no category the app tells it by the name
 CATEGORIES: dict[int, dict[int, DeviceCategory]] = {
     zha.PROFILE_ID: {
         zha.DeviceType.ON_OFF_LIGHT: DeviceCategory.light,
@@ -42,21 +43,15 @@ CATEGORIES: dict[int, dict[int, DeviceCategory]] = {
         zha.DeviceType.ON_OFF_SENSOR: DeviceCategory.sensors,
         zha.DeviceType.ON_OFF_SWITCH: DeviceCategory.other,
         zha.DeviceType.LEVEL_CONTROL_SWITCH: DeviceCategory.other,
-        zha.DeviceType.ON_OFF_OUTPUT: DeviceCategory.other,
-        zha.DeviceType.LEVEL_CONTROLLABLE_OUTPUT: DeviceCategory.other,
         zha.DeviceType.SCENE_SELECTOR: DeviceCategory.other,
         zha.DeviceType.CONFIGURATION_TOOL: DeviceCategory.other,
         zha.DeviceType.REMOTE_CONTROL: DeviceCategory.other,
         zha.DeviceType.COMBINED_INTERFACE: DeviceCategory.other,
         zha.DeviceType.RANGE_EXTENDER: DeviceCategory.other,
-        zha.DeviceType.MAIN_POWER_OUTLET: DeviceCategory.other,
         zha.DeviceType.CONSUMPTION_AWARENESS_DEVICE: DeviceCategory.other,
         zha.DeviceType.HOME_GATEWAY: DeviceCategory.other,
-        zha.DeviceType.SMART_PLUG: DeviceCategory.other,
         zha.DeviceType.WHITE_GOODS: DeviceCategory.other,
         zha.DeviceType.METER_INTERFACE: DeviceCategory.other,
-        zha.DeviceType.ON_OFF_PLUG_IN_UNIT: DeviceCategory.other,
-        zha.DeviceType.DIMMABLE_PLUG_IN_UNIT: DeviceCategory.other,
         zha.DeviceType.PUMP: DeviceCategory.other,
         zha.DeviceType.PUMP_CONTROLLER: DeviceCategory.other,
         zha.DeviceType.COLOR_CONTROLLER: DeviceCategory.other,
@@ -72,8 +67,6 @@ CATEGORIES: dict[int, dict[int, DeviceCategory]] = {
         zll.DeviceType.EXTENDED_COLOR_LIGHT: DeviceCategory.light,
         zll.DeviceType.COLOR_TEMPERATURE_LIGHT: DeviceCategory.light,
         zll.DeviceType.ON_OFF_SENSOR: DeviceCategory.sensors,
-        zll.DeviceType.ON_OFF_PLUGIN_UNIT: DeviceCategory.other,
-        zll.DeviceType.DIMMABLE_PLUGIN_UNIT: DeviceCategory.other,
         zll.DeviceType.COLOR_CONTROLLER: DeviceCategory.other,
         zll.DeviceType.COLOR_SCENE_CONTROLLER: DeviceCategory.other,
         zll.DeviceType.CONTROLLER: DeviceCategory.other,

@@ -86,7 +86,9 @@ async def test_discovers_joining_device(zigbee):
         (zha.DeviceType.DOOR_LOCK, [], None, "security"),
         (zha.DeviceType.ON_OFF_OUTPUT, [6, 0x0101], None, "security"),  # a lock by its cluster only
         (zha.DeviceType.WINDOW_COVERING_DEVICE, [0x0102], None, "security"),
-        (zha.DeviceType.SMART_PLUG, [6], None, "other"),
+        (zha.DeviceType.SMART_PLUG, [6], None, None),  # what it drives may be a garage door
+        (zha.DeviceType.ON_OFF_OUTPUT, [6], None, None),
+        (zha.DeviceType.ON_OFF_PLUG_IN_UNIT, [6, 0x0300], None, "light"),
         (zha.DeviceType.ON_OFF_SWITCH, [], None, "other"),  # type 0
         (zha.DeviceType.OCCUPANCY_SENSOR, [0x0406, 0x0402], None, "sensors"),
         (0x7777, [0x0402], None, "climate"),
@@ -119,9 +121,33 @@ async def test_offers_a_device_under_its_category(
     assert output.received_discoveries[-1].device_category == category
 
 
-def test_every_device_type_has_a_category_but_a_zone_which_its_zone_type_tells():
-    assert set(zha.DeviceType) - CATEGORIES[zha.PROFILE_ID].keys() == {zha.DeviceType.IAS_ZONE}
-    assert set(zll.DeviceType) == CATEGORIES[zll.PROFILE_ID].keys()
+async def test_a_relay_with_a_button_is_offered_without_a_category(zigbee):
+    controller, output, _repo, app = zigbee
+    device = app.add_device(nwk=conftest.MOCK_NWK, ieee=conftest.MOCK_IEEE)
+    for id, device_type in enumerate([zha.DeviceType.ON_OFF_OUTPUT, zha.DeviceType.ON_OFF_SWITCH], start=1):
+        endpoint = device.add_endpoint(id)
+        endpoint.profile_id, endpoint.device_type = zha.PROFILE_ID, device_type
+
+    controller.device_initialized(device)
+
+    await wait_for(lambda: bool(output.received_discoveries))
+    assert output.received_discoveries[-1].device_category is None
+
+
+def test_every_device_type_has_a_category_but_a_zone_and_what_only_switches_a_load():
+    assert set(zha.DeviceType) - CATEGORIES[zha.PROFILE_ID].keys() == {
+        zha.DeviceType.IAS_ZONE,
+        zha.DeviceType.ON_OFF_OUTPUT,
+        zha.DeviceType.LEVEL_CONTROLLABLE_OUTPUT,
+        zha.DeviceType.MAIN_POWER_OUTLET,
+        zha.DeviceType.SMART_PLUG,
+        zha.DeviceType.ON_OFF_PLUG_IN_UNIT,
+        zha.DeviceType.DIMMABLE_PLUG_IN_UNIT,
+    }
+    assert set(zll.DeviceType) - CATEGORIES[zll.PROFILE_ID].keys() == {
+        zll.DeviceType.ON_OFF_PLUGIN_UNIT,
+        zll.DeviceType.DIMMABLE_PLUGIN_UNIT,
+    }
 
 
 async def _discover(controller, output):

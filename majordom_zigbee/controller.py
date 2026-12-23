@@ -185,13 +185,16 @@ async def _ensure_quirks_loaded():
 def _category(zbdevice: ZPDevice) -> DeviceCategory | None:
     """What the device's interview tells of it; None when that isn't enough, so nothing wrong is claimed."""
     found: list[DeviceCategory] = []
-    is_partly_known = False
+    is_partly_known = has_unmapped_type = False
     for endpoint in zbdevice.non_zdo_endpoints:
         clusters = endpoint.in_clusters
         if TUYA_CLUSTER in clusters:
             is_partly_known = True
-        elif category := CATEGORIES.get(endpoint.profile_id, {}).get(endpoint.device_type):
-            found.append(category)
+        elif (types := CATEGORIES.get(endpoint.profile_id)) is not None:
+            if category := types.get(endpoint.device_type):
+                found.append(category)
+            else:
+                has_unmapped_type = True
         if zone := clusters.get(IasZone.cluster_id):
             if category := CATEGORIES_BY_ZONE_TYPE.get(zone.get(IasZone.AttributeDefs.zone_type.id)):
                 found.append(category)
@@ -199,6 +202,8 @@ def _category(zbdevice: ZPDevice) -> DeviceCategory | None:
                 is_partly_known = True  # not read yet: it may be a door's contact
         found += [category for cluster, category in CATEGORIES_BY_CLUSTER.items() if cluster in clusters]
     category = DeviceCategory.main_of(found)
+    if category == DeviceCategory.other and has_unmapped_type:  # a relay with a button is no mere button
+        return None
     return None if is_partly_known and category != DeviceCategory.security else category
 
 

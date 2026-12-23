@@ -34,6 +34,7 @@ from majordom_integration_sdk import SettingsExtraField as Extra
 from majordom_integration_sdk.schemas.command import DeviceCommand
 from majordom_integration_sdk.schemas.device import (
     CredentialsType,
+    DeviceCategory,
     Discovery,
     NonEmptyStr,
     ParameterState,
@@ -61,6 +62,7 @@ from zigpy.device import Device as ZPDevice  # ZP - ZigPy
 from zigpy.exceptions import DeliveryError, ZigbeeException
 from zigpy.types import EUI64
 from zigpy.zcl.clusters.general import Identify
+from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.foundation import Status as ZCLStatus
 from zigpy.zcl.foundation import ZCLAttributeAccess, ZCLAttributeDef, ZCLCommandDef
 
@@ -80,9 +82,13 @@ from .model import (
 )
 from .radio import ZIGPY_DIALECTS, application_class
 from .zigbee_spec import (
+    CATEGORIES,
+    CATEGORIES_BY_CLUSTER,
+    CATEGORIES_BY_ZONE_TYPE,
     EVERYDAY_COMMANDS,
     MAIN_PARAMETER_BY_CLUSTER,
     SYSTEM_CLUSTERS,
+    TUYA_CLUSTER,
     MainParameterSpec,
     UxSpec,
     classify_attribute,
@@ -174,6 +180,26 @@ async def _ensure_quirks_loaded():
     await asyncio.to_thread(setup)  # seconds of imports, off the event loop the Hub shares (as Home Assistant does)
     _quirks_loaded = True
     log.debug("[QUIRKS] zhaquirks registered into zigpy registry")
+
+
+def _category(zbdevice: ZPDevice) -> DeviceCategory | None:
+    """What the device's interview tells of it; None when that isn't enough, so nothing wrong is claimed."""
+    found: list[DeviceCategory] = []
+    is_partly_known = False
+    for endpoint in zbdevice.non_zdo_endpoints:
+        clusters = endpoint.in_clusters
+        if TUYA_CLUSTER in clusters:
+            is_partly_known = True
+        elif category := CATEGORIES.get(endpoint.profile_id, {}).get(endpoint.device_type):
+            found.append(category)
+        if zone := clusters.get(IasZone.cluster_id):
+            if category := CATEGORIES_BY_ZONE_TYPE.get(zone.get(IasZone.AttributeDefs.zone_type.id)):
+                found.append(category)
+            else:
+                is_partly_known = True  # not read yet: it may be a door's contact
+        found += [category for cluster, category in CATEGORIES_BY_CLUSTER.items() if cluster in clusters]
+    category = DeviceCategory.main_of(found)
+    return None if is_partly_known and category != DeviceCategory.security else category
 
 
 def _is_seen_lately(zbdevice: ZPDevice) -> bool:
@@ -1042,7 +1068,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             transport=NonEmptyStr("ZIGBEE"),
             device_manufacturer=None,
             device_name=NonEmptyStr(device.name),
-            device_category=None,
+            device_category=_category(device),
             device_icon=None,
         )
         self._majordom_discoveries[physical_id] = discovery

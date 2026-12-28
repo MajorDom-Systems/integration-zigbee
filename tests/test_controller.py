@@ -316,7 +316,7 @@ async def test_a_command_without_a_value_for_an_attribute_is_invalid(zigbee):
         await _send(zigbee, PARAM_ATTRIBUTE_ID)
 
 
-async def test_identify_asks_the_device_for_ten_seconds(zigbee, monkeypatch):
+async def test_identify_asks_the_device_for_five_seconds(zigbee, monkeypatch):
     monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [Identify.cluster_id, OnOff.cluster_id])
     controller, _output, repository, _app = zigbee
     device = await _device(repository, (await _pair(zigbee)).id)
@@ -325,7 +325,7 @@ async def test_identify_asks_the_device_for_ten_seconds(zigbee, monkeypatch):
 
     await controller.identify(device)
 
-    assert [call.args for call in command.await_args_list] == [(0x00, 10)]
+    assert [call.args for call in command.await_args_list] == [(0x00, 5)]
 
 
 async def test_identify_of_a_device_that_cannot_says_so(zigbee):

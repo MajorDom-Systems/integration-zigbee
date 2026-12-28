@@ -694,7 +694,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         try:
             async with asyncio.timeout(_READ_TIMEOUT):  # zigpy would wait minutes for a sleeping device
                 for cluster in clusters:
-                    await cluster.identify(10)  # 10 - identification time
+                    await cluster.identify(5)  # 5 - identification time
         except (DeliveryError, TimeoutError) as e:
             raise DeviceUnreachableError(f"Device {device.integration_data.ieee} didn't answer: {e}") from e
 

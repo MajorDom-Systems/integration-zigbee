@@ -27,7 +27,8 @@ class ZBAttributeUpdatedListener:
 
     def attribute_did_change(self, change: AttributeReportedEvent | AttributeUpdatedEvent):
         cluster, attribute_id = self._cluster, change.attribute_id
-        if (attribute := cluster.attributes.get(attribute_id)) is not None and is_security_key(attribute):
+        attribute = cluster.attributes.get(attribute_id)
+        if attribute is None or is_security_key(attribute):  # unknown: a vendor's raw message, a quirk reads it
             return
         endpoint_id = cluster.endpoint.endpoint_id
         parameter_id = self._controller._mapper.attribute_parameter_uuid(

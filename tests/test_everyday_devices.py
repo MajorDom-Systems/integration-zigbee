@@ -163,10 +163,11 @@ async def test_a_motion_sensor_shows_motion_light_and_battery(zigbee, monkeypatc
     monkeypatch.setattr(LocalMotionCluster, "reset_s", 0.05)
     output.events.clear()
     _receive(app, 0xFCC0, b"\x12\x01\x23" + (65536 + 40).to_bytes(4, "little"))
-    reported = await _values_reported(output, state, count=4)
+    reported = await _values_reported(output, state, count=3)
+    assert {event.parameter_id for event in output.events} <= {p.id for p in state.parameters}
     assert reported["occupancy"] is reported["motion"] is True
     assert reported["measured_value"] == 40
-    await wait_for(lambda: len(output.events) > 4)
+    await wait_for(lambda: len(output.events) > 3)
     motion = [e.value for e in output.events if e.parameter_id == shown["motion"].id]
     assert motion == [True, False]
 

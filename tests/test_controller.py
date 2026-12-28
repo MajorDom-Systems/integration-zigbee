@@ -316,16 +316,17 @@ async def test_a_command_without_a_value_for_an_attribute_is_invalid(zigbee):
         await _send(zigbee, PARAM_ATTRIBUTE_ID)
 
 
-async def test_identify_asks_the_device_for_five_seconds(zigbee, monkeypatch):
+@pytest.mark.parametrize(("chosen", "seconds"), [({}, 5), ({"seconds": 20}, 20)])
+async def test_identify_tells_the_device_how_long(zigbee, monkeypatch, chosen, seconds):
     monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [Identify.cluster_id, OnOff.cluster_id])
     controller, _output, repository, _app = zigbee
     device = await _device(repository, (await _pair(zigbee)).id)
     command = cast(AsyncMock, zigpy.zcl.Cluster.command)
     command.reset_mock()
 
-    await controller.identify(device)
+    await controller.identify(device, **chosen)
 
-    assert [call.args for call in command.await_args_list] == [(0x00, 5)]
+    assert [call.args for call in command.await_args_list] == [(0x00, seconds)]
 
 
 async def test_identify_of_a_device_that_cannot_says_so(zigbee):

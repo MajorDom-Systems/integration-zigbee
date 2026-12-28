@@ -116,34 +116,73 @@ class MainParameterSpec(NamedTuple):
     main_parameter for a device exposing that cluster. Iteration order is priority order — the
     first cluster below that a device exposes wins.
 
-    - command main (default): ``target_id`` is a command id; ``default_arguments`` are sent with it
-      (None = the command takes no arguments, e.g. OnOff.toggle).
-    - attribute main (``is_attribute=True``): ``target_id`` is an attribute id; a tap writes it. For
-      an enum attribute (e.g. FanControl.fan_mode) ``cycle`` is the value subset the tap rotates
-      through (e.g. off/on for a toggle); it's stored on the parameter's ``default_value`` at
-      pairing so the relay derives the next value. ``None`` -> cycle the param's full valid_values.
+    - attribute main (default): ``target_id`` is an attribute id; a tap sets its next value. A bool flips; of
+      anything else ``cycle`` is the value subset the tap rotates through (e.g. off/on for a toggle). It's stored
+      on the parameter's ``default_value`` at pairing so the relay derives the next value.
+    - command main (``is_command=True``): ``target_id`` is the id of a command that takes no arguments.
+    ``fallback`` is tried when the device lacks this one (an optional attribute).
     """
 
     target_id: int
-    default_arguments: dict[str, Any] | None = None
-    is_attribute: bool = False
     cycle: list[int] | None = None
+    is_command: bool = False
+    fallback: "MainParameterSpec | None" = None
 
 
-# Command/field names are from zigpy's cluster definitions. FanControl (0x0202) has no commands —
-# it's driven by the fan_mode attribute, so its one-tap is an ATTRIBUTE main that cycles off/on.
 MAIN_PARAMETER_BY_CLUSTER: dict[int, MainParameterSpec] = {
-    0x0006: MainParameterSpec(0x02, None),  # OnOff.toggle
-    0x0008: MainParameterSpec(
-        0x04, {"level": 254, "transition_time": 0}
-    ),  # LevelControl.move_to_level_with_on_off (full)
-    0x0300: MainParameterSpec(
-        0x06, {"hue": 0, "saturation": 254, "transition_time": 0, "options_mask": 0, "options_override": 0}
-    ),  # Color.move_to_hue_and_saturation
-    0x0102: MainParameterSpec(0x05, {"percentage_lift_value": 100}),  # WindowCovering.go_to_lift_percentage (open)
-    0x0101: MainParameterSpec(0x00, {"pin_code": None}),  # DoorLock.lock_door
-    # FanControl.fan_mode attribute — tap cycles Off(0) <-> On(4) (a toggle).
-    0x0202: MainParameterSpec(0x0000, is_attribute=True, cycle=[0x00, 0x04]),
+    0x0006: MainParameterSpec(0x0000),  # OnOff.on_off
+    # WindowCovering.current_position_lift_percentage open <-> closed; without a position, up_open
+    0x0102: MainParameterSpec(0x0008, cycle=[0, 100], fallback=MainParameterSpec(0x00, is_command=True)),
+    0x0101: MainParameterSpec(0x0000, cycle=[1, 2]),  # DoorLock.lock_state locked <-> unlocked
+    0x0202: MainParameterSpec(0x0000, cycle=[0x00, 0x04]),  # FanControl.fan_mode off <-> on
+}
+
+
+class WriteCommand(NamedTuple):
+    """How a value set on a read-only state attribute reaches the device: a value in ``by_value`` sends that
+    argument-less command; any other value sends ``command_id`` with the value as its ``field``, plus ``arguments``."""
+
+    by_value: dict[Any, int] = {}
+    command_id: int | None = None
+    field: str = ""
+    arguments: dict[str, Any] = {}
+
+
+# Read-only state attributes set through their cluster's commands, so that one `control` parameter both shows the
+# state and changes it. The mirror of Matter's WRITE_COMMANDS.
+WRITE_COMMANDS: dict[tuple[int, int], WriteCommand] = {
+    (0x0006, 0x0000): WriteCommand({False: 0x00, True: 0x01}),  # OnOff.on_off: off / on
+    # LevelControl.current_level: with_on_off, as a brightness set on a lamp that is off turns it on
+    (0x0008, 0x0000): WriteCommand(command_id=0x04, field="level", arguments={"transition_time": 0}),
+    (0x0300, 0x0000): WriteCommand(  # Color.current_hue: move_to_hue the shortest way
+        command_id=0x00, field="hue", arguments={"direction": 0, "transition_time": 0}
+    ),
+    (0x0300, 0x0001): WriteCommand(command_id=0x03, field="saturation", arguments={"transition_time": 0}),
+    (0x0300, 0x0007): WriteCommand(  # Color.color_temperature: move_to_color_temp
+        command_id=0x0A, field="color_temp_mireds", arguments={"transition_time": 0}
+    ),
+    # DoorLock.lock_state: lock_door / unlock_door (a PIN goes with the commands themselves)
+    (0x0101, 0x0000): WriteCommand({1: 0x00, 2: 0x01}),
+    (0x0102, 0x0008): WriteCommand(  # WindowCovering lift: 0 up_open, 100 down_close, else go_to_lift_percentage
+        {0: 0x00, 100: 0x01}, command_id=0x05, field="percentage_lift_value"
+    ),
+    (0x0102, 0x0009): WriteCommand(command_id=0x08, field="percentage_tilt_value"),
+}
+
+# Sent through their cluster's control attribute (see WRITE_COMMANDS), so not offered beside it
+SYSTEM_COMMANDS: set[tuple[int, int]] = {
+    (0x0006, 0x00),
+    (0x0006, 0x01),
+    (0x0006, 0x02),  # OnOff off / on / toggle
+    (0x0008, 0x00),
+    (0x0008, 0x04),  # LevelControl move_to_level / _with_on_off
+    (0x0300, 0x00),
+    (0x0300, 0x03),
+    (0x0300, 0x06),
+    (0x0300, 0x07),
+    (0x0300, 0x0A),  # Color move_to_hue / _saturation / _hue_and_saturation / _color / _color_temp
+    (0x0102, 0x05),
+    (0x0102, 0x08),  # WindowCovering go_to_lift_percentage / go_to_tilt_percentage
 }
 
 
@@ -162,6 +201,7 @@ SYSTEM_CLUSTERS: set[int] = {
 # exposed. Routers list it on its own endpoint.
 GREEN_POWER_ENDPOINT = 242
 GREEN_POWER_CLUSTER = 0x0021
+MANUFACTURER_CLUSTERS = range(0xFC00, 0x10000)
 
 
 def is_security_key(attribute: ZCLAttributeDef) -> bool:
@@ -172,7 +212,7 @@ def is_security_key(attribute: ZCLAttributeDef) -> bool:
 
 # --- Visibility curation (see docs/device-integration/parameter-ux recipe) ------------
 # Zigbee attributes carry a Report flag, which is a decent "this is a live reading" signal, so the
-# controller keeps `reportable -> user` as a fallback. Curation refines it:
+# controller keeps `reportable -> setting` as a fallback. Curation refines it:
 #   - EVERYDAY_CONTROL_ATTRIBUTES: writable everyday controls -> user (+ forced control role, since
 #     zigpy sometimes under-declares access, e.g. FanControl.fan_mode has no flags at all)
 #   - USER_READINGS: readings that must show even if a device doesn't mark them reportable -> user
@@ -187,17 +227,13 @@ EVERYDAY_CONTROL_ATTRIBUTES: set[tuple[int, int]] = {
 }
 
 USER_READINGS: set[tuple[int, int]] = {
-    (0x0006, 0x0000),  # OnOff.on_off
-    (0x0008, 0x0000),  # LevelControl.current_level
     (0x0201, 0x0000),  # Thermostat.local_temperature
     (0x0402, 0x0000),  # TemperatureMeasurement.measured_value
     (0x0405, 0x0000),  # RelativeHumidity.measured_value
     (0x0400, 0x0000),  # IlluminanceMeasurement.measured_value
-    (0x0102, 0x0008),  # WindowCovering.current_position_lift_percentage
-    (0x0102, 0x0009),  # WindowCovering.current_position_tilt_percentage
+    (0x0406, 0x0000),  # OccupancySensing.occupancy
     (0x0001, 0x0021),  # PowerConfiguration.battery_percentage_remaining
     (0x0500, 0x0002),  # IasZone.zone_status
-    (0x0101, 0x0000),  # DoorLock.lock_state
     (0x0101, 0x0003),  # DoorLock.door_state
     # Energy: the primary readings only (see CONFIG_HEAVY_CLUSTERS); the min/max/overload/phase-B/C
     # variants stay hidden.
@@ -211,12 +247,19 @@ USER_READINGS: set[tuple[int, int]] = {
 }
 
 # Per-attribute visibility overrides (win over everything). For the handful of readings that would
-# otherwise land in the wrong bucket via the reportable fallback.
+# otherwise land in the wrong bucket via the fallback.
 VISIBILITY_OVERRIDES: dict[tuple[int, int], ParameterVisibility] = {
     (0x0300, 0x0003): ParameterVisibility.system,  # Color.current_x (CIE machine encoding — redundant with hue/sat)
     (0x0300, 0x0004): ParameterVisibility.system,  # Color.current_y
     (0x0201, 0x0007): ParameterVisibility.setting,  # Thermostat.pi_cooling_demand (diagnostic, not everyday)
     (0x0201, 0x0008): ParameterVisibility.setting,  # Thermostat.pi_heating_demand
+    (0x0001, 0x0020): ParameterVisibility.setting,  # PowerConfiguration.battery_voltage
+    (0x0006, 0x4000): ParameterVisibility.system,  # OnOff.global_scene_control
+    (0x0006, 0x4001): ParameterVisibility.setting,  # OnOff.on_time
+    (0x0006, 0x4002): ParameterVisibility.setting,  # OnOff.off_wait_time
+    (0x0008, 0x0001): ParameterVisibility.system,  # LevelControl.remaining_time
+    **{(0x0008, i): ParameterVisibility.system for i in (0x04, 0x05, 0x06)},  # LevelControl.*_frequency
+    (0x0008, 0x000F): ParameterVisibility.setting,  # LevelControl.options
 }
 
 # Clusters where `reportable` is a poor "user reading" signal because most reportable attributes
@@ -228,17 +271,9 @@ CONFIG_HEAVY_CLUSTERS: set[int] = {0x0101, 0x0B04, 0x0702}  # DoorLock, Electric
 # Commands that are everyday one-tap actions (-> user). Every other command on a non-system cluster
 # defaults to `setting` (advanced: schedule/credential/log management). ids from zigpy definitions.
 EVERYDAY_COMMANDS: set[tuple[int, int]] = {
-    (0x0006, 0x00),
-    (0x0006, 0x01),
-    (0x0006, 0x02),  # OnOff off / on / toggle
-    (0x0008, 0x00),
-    (0x0008, 0x04),  # LevelControl move_to_level / _with_on_off
-    (0x0300, 0x06),
-    (0x0300, 0x0A),  # Color move_to_hue_and_saturation / move_to_color_temp
     (0x0102, 0x00),
     (0x0102, 0x01),
-    (0x0102, 0x02),
-    (0x0102, 0x05),  # WindowCovering up/down/stop/go_to_lift%
+    (0x0102, 0x02),  # WindowCovering up/down/stop
     (0x0101, 0x00),
     (0x0101, 0x01),  # DoorLock lock_door / unlock_door (credential/schedule cmds stay setting)
 }
@@ -331,7 +366,7 @@ def _our_attribute_ux() -> dict[tuple[int, int], UxSpec]:
     out: dict[tuple[int, int], UxSpec] = {}
     for key in USER_READINGS:
         out[key] = UxSpec(ParameterVisibility.user, ParameterRole.sensor)
-    for key in EVERYDAY_CONTROL_ATTRIBUTES:
+    for key in EVERYDAY_CONTROL_ATTRIBUTES | WRITE_COMMANDS.keys():
         out[key] = UxSpec(ParameterVisibility.user, ParameterRole.control)
     for key, vis in VISIBILITY_OVERRIDES.items():
         out[key] = UxSpec(vis)
@@ -349,7 +384,7 @@ def _zha_uxspec(key: tuple[int, int]) -> UxSpec | None:
 
 
 # Flip to True once harvested + quirk coverage is validated on real devices: unmatched attributes
-# then hide (system) instead of the reportable->user heuristic. See the zigbee README (fallback).
+# then hide (system) instead of the reportable->setting heuristic. See the zigbee README (fallback).
 _FALLBACK_HIDE_UNCURATED = False
 
 
@@ -366,10 +401,11 @@ def classify_attribute(
     and a source tag (for logging / drift). Ladder, first match wins:
 
       1. OUR_ATTRIBUTE_UX          — hand curation, a human's call wins over everything
-      2. metadata / manufacturer-on-system-cluster — forced system (safety)
+      2. metadata / global attributes / manufacturer-on-system-cluster — forced system (safety)
       3. quirk_ux                  — v2 QuirkBuilder entity metadata (runtime, device-specific)
       4. ZHA_ATTRIBUTE_UX          — harvested standard-spec judgment
-      5. fallback policy           — heuristic; WARNS (uncurated attribute)
+      5. system clusters, a manufacturer cluster's readings — hidden
+      6. fallback policy           — heuristic; WARNS (uncurated attribute)
     """
     key = (cluster_id, attribute_id)
 
@@ -378,9 +414,10 @@ def classify_attribute(
 
     if is_metadata_attribute(cluster_id, attribute_id, name):
         return UxSpec(ParameterVisibility.system), "metadata"
-    # Manufacturer-specific attrs (>= 0xF000) on infrastructure clusters stay hidden.
-    if attribute_id >= 0xF000 and cluster_id in SYSTEM_CLUSTERS:
-        return UxSpec(ParameterVisibility.system), "mfr-on-system-cluster"
+    # Global attributes (cluster_revision, reporting_status) and manufacturer-specific ones on infrastructure
+    # clusters stay hidden.
+    if attribute_id in (0xFFFD, 0xFFFE) or (attribute_id >= 0xF000 and cluster_id in SYSTEM_CLUSTERS):
+        return UxSpec(ParameterVisibility.system), "system"
 
     if quirk_ux is not None:
         return quirk_ux, "quirk-v2"
@@ -388,13 +425,16 @@ def classify_attribute(
     if (spec := _zha_uxspec(key)) is not None:
         return spec, "zha"
 
-    # 5. Fallback policy (uncurated) — WARNS. Kept as a heuristic until coverage is validated.
-    if _FALLBACK_HIDE_UNCURATED or cluster_id in SYSTEM_CLUSTERS:
+    if cluster_id in SYSTEM_CLUSTERS or (cluster_id in MANUFACTURER_CLUSTERS and not writable):
+        return UxSpec(ParameterVisibility.system), "system-cluster"
+
+    # 6. Fallback policy (uncurated) — WARNS. Kept as a heuristic until coverage is validated.
+    if _FALLBACK_HIDE_UNCURATED:
         return UxSpec(ParameterVisibility.system), "fallback-system"
-    if reportable and cluster_id not in CONFIG_HEAVY_CLUSTERS:
-        return UxSpec(ParameterVisibility.user), "fallback-reportable"
     if writable:
         return UxSpec(ParameterVisibility.setting), "fallback-writable"
+    if reportable and cluster_id not in CONFIG_HEAVY_CLUSTERS:
+        return UxSpec(ParameterVisibility.setting), "fallback-reportable"
     return UxSpec(ParameterVisibility.system), "fallback-system"
 
 
@@ -417,8 +457,56 @@ METADATA_SOURCES: dict[tuple[int, int], MetadataSource] = {
     (0x0404, 0x0000): MetadataSource(0x0001, 0x0002),  # Flow.measured_value <- min/max_measured_value
     (0x0405, 0x0000): MetadataSource(0x0001, 0x0002),  # Humidity.measured_value <- min/max_measured_value
     # Thermostat setpoints bounded by the device's absolute-limit attributes.
-    (0x0201, 0x0011): MetadataSource(0x0007, 0x0008),  # occupied_cooling_setpoint <- abs_min/max_cool_setpoint_limit
+    (0x0201, 0x0011): MetadataSource(0x0005, 0x0006),  # occupied_cooling_setpoint <- abs_min/max_cool_setpoint_limit
     (0x0201, 0x0012): MetadataSource(0x0003, 0x0004),  # occupied_heating_setpoint <- abs_min/max_heat_setpoint_limit
+    (0x0300, 0x0007): MetadataSource(0x400B, 0x400C),  # Color.color_temperature <- color_temp_physical_min/max
+}
+
+# (cluster_id, attribute_id) -> its real bounds where the wire type's are wider; the device's own limits win.
+ATTRIBUTE_RANGES: dict[tuple[int, int], tuple[int, int]] = {
+    (0x0008, 0x0000): (1, 254),  # LevelControl.current_level
+    (0x0300, 0x0000): (0, 254),  # Color.current_hue
+    (0x0300, 0x0001): (0, 254),  # Color.current_saturation
+    (0x0102, 0x0008): (0, 100),  # WindowCovering.current_position_lift_percentage
+    (0x0102, 0x0009): (0, 100),  # WindowCovering.current_position_tilt_percentage
+    (0x0001, 0x0021): (0, 200),  # PowerConfiguration.battery_percentage_remaining (see ATTRIBUTE_SCALE)
+    (0x0405, 0x0000): (0, 10000),  # RelativeHumidity.measured_value (see ATTRIBUTE_SCALE)
+}
+
+# Multiplier of a raw attribute value to its ATTRIBUTE_UNITS unit.
+ATTRIBUTE_SCALE: dict[tuple[int, int], float] = {
+    (0x0001, 0x0020): 0.1,  # PowerConfiguration.battery_voltage
+    (0x0001, 0x0021): 0.5,  # PowerConfiguration.battery_percentage_remaining
+    (0x0002, 0x0000): 0.01,  # DeviceTemperature.current_temperature
+    **{(0x0201, attribute_id): 0.01 for attribute_id in (0x00, 0x01, *range(0x03, 0x07), *range(0x11, 0x19))},
+    (0x0201, 0x0010): 0.1,  # Thermostat.local_temperature_calibration
+    (0x0201, 0x0019): 0.1,  # Thermostat.min_setpoint_dead_band
+    # Temperature, humidity, leaf wetness, soil moisture: measured_value and its bounds
+    **{(cluster_id, i): 0.01 for cluster_id in (0x0402, 0x0405, 0x0407, 0x0408) for i in range(3)},
+    **{(0x0403, i): 100 for i in range(3)},  # PressureMeasurement: hPa -> Pa
+    **{(0x0404, i): 0.1 for i in range(3)},  # FlowMeasurement
+    (0x040C, 0x0000): 1e6,  # CarbonMonoxide: fraction -> ppm
+    (0x040D, 0x0000): 1e6,  # CarbonDioxide: fraction -> ppm
+}
+
+ZONE_STATUS = (0x0500, 0x0002)  # IasZone.zone_status
+ZONE_TYPE = 0x0001  # IasZone.zone_type
+# IasZone.zone_type -> what its alarm means
+ZONE_NAMES: dict[int, str] = {
+    0x000D: "motion",
+    0x0015: "door_open",
+    0x0028: "smoke",
+    0x002A: "leak",
+    0x002B: "carbon_monoxide",
+    0x002D: "vibration",
+    0x0226: "glass_break",
+}
+ILLUMINANCE = (0x0400, 0x0000)  # IlluminanceMeasurement.measured_value, logarithmic
+
+# (cluster_id, attribute_id) of a bitmap that is one yes/no reading -> the bits that make it a yes.
+BITMAP_READINGS: dict[tuple[int, int], int] = {
+    ZONE_STATUS: 0b11,  # alarm 1 or 2
+    (0x0406, 0x0000): 0b1,  # OccupancySensing.occupancy
 }
 
 
@@ -466,8 +554,8 @@ ATTRIBUTE_UNITS: dict[tuple[int, int], ParameterUnit] = {
     # Lighting (0x0300)
     # -------------------------
     # Color Control (0x0300)
-    (0x0300, 0x0001): ParameterUnit.percentage,  # current_hue
-    (0x0300, 0x0003): ParameterUnit.percentage,  # current_saturation
+    (0x0300, 0x0000): ParameterUnit.arcdegree,  # current_hue
+    (0x0300, 0x0001): ParameterUnit.percentage,  # current_saturation
     (0x0300, 0x0007): ParameterUnit.mired,  # color_temperature_mireds
     (0x0300, 0x4010): ParameterUnit.plain,  # color_temp_physical_min_mireds
     (0x0300, 0x4011): ParameterUnit.plain,  # color_temp_physical_max_mireds
@@ -615,8 +703,8 @@ ATTRIBUTE_MIN_STEP: dict[tuple[int, int], int | float] = {
     # Level Control (0x0008)
     (0x0008, 0x0000): 1,  # current_level
     # Color Control (0x0300)
-    (0x0300, 0x0001): 1,  # current_hue
-    (0x0300, 0x0003): 1,  # current_saturation
+    (0x0300, 0x0000): 1,  # current_hue
+    (0x0300, 0x0001): 1,  # current_saturation
     (0x0300, 0x0007): 1,  # color_temperature_mireds
     # Thermostat (0x0201)
     (0x0201, 0x0010): 0.1,  # local_temperature_calibration

@@ -52,11 +52,10 @@ from zigpy.config import (
 )
 from zigpy.exceptions import DeliveryError
 from zigpy.profiles import zha, zll
-from zigpy.zcl.clusters.closures import DoorLock, WindowCovering
+from zigpy.zcl.clusters.closures import WindowCovering
 from zigpy.zcl.clusters.general import Basic, Commissioning, GreenPowerProxy, LevelControl, OnOff
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
 from zigpy.zcl.clusters.hvac import Fan
-from zigpy.zcl.clusters.lighting import Color
 from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.clusters.smartenergy import Metering
 from zigpy.zcl.foundation import DataTypeId, ZCLAttributeDef
@@ -67,7 +66,7 @@ from majordom_zigbee import ZigBeeController, ZigpyDriver
 from majordom_zigbee.listener import ZBAttributeUpdatedListener
 from majordom_zigbee.mapper import ZigBeeMapper
 from majordom_zigbee.model import ZBDevice, ZBDeviceIntegrationData, ZBDeviceState, ZBParameter
-from majordom_zigbee.zigbee_spec import CATEGORIES, MAIN_PARAMETER_BY_CLUSTER
+from majordom_zigbee.zigbee_spec import CATEGORIES
 
 _NO_RADIO = patch("bellows.zigbee.application.ControllerApplication.new", side_effect=OSError("no radio"))
 
@@ -152,6 +151,16 @@ def test_every_device_type_has_a_category_but_a_zone_and_what_only_switches_a_lo
         zll.DeviceType.ON_OFF_PLUGIN_UNIT,
         zll.DeviceType.DIMMABLE_PLUGIN_UNIT,
     }
+
+
+async def test_the_pairing_window_closes_early(zigbee):
+    # permit-join for 0 seconds ends it on the coordinator and on every router the window was broadcast to
+    controller, _output, _repo, app = zigbee
+    app.permit = AsyncMock()
+
+    await controller.stop_pairing_window()
+
+    app.permit.assert_awaited_once_with(0)
 
 
 async def _discover(controller, output):
@@ -480,11 +489,12 @@ async def test_fetch_returns_the_read_device_and_saves_and_reports_nothing(zigbe
         ].value is None  # untouched
 
 
-async def test_fetch_keeps_the_main_parameter_the_user_picked(zigbee):
+async def test_fetch_keeps_the_main_parameter_the_user_picked(zigbee, monkeypatch):
+    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [WindowCovering.cluster_id])
     controller, output, repository, _app = zigbee
     discovery = await _pair(zigbee)
     device = await _device(repository, discovery.id)
-    picked = UUID(PARAM_ATTRIBUTE_ID)
+    picked = controller._mapper.command_parameter_uuid(discovery.id, 1, WindowCovering.cluster_id, 0x02)
     device.main_parameter = picked
     state = await controller.fetch(device)
     assert state is not None and state.main_parameter == picked
@@ -832,7 +842,8 @@ async def test_stop_ends_an_attribute_report_in_flight(zigbee):
 
     output.controller_did_receive_events = busy
     before = asyncio.all_tasks()
-    ZBAttributeUpdatedListener(controller, UUID(DEVICE_ID), cluster).attribute_updated(0, True, None)
+    ZBAttributeUpdatedListener(controller, UUID(DEVICE_ID), cluster)
+    cluster.update_attribute(OnOff.AttributeDefs.on_off.id, t.Bool.true)
     (report,) = asyncio.all_tasks() - before
     await controller.stop()
     assert report.cancelled()
@@ -910,46 +921,6 @@ async def test_struct_command_value_keyed_by_field_name_still_works(zigbee):
 
     assert sent.move_mode is LevelControl.MoveMode.Up
     assert sent.rate == 7
-
-
-@pytest.mark.parametrize(
-    ("cluster", "command_id"),
-    [(LevelControl, 0x04), (Color, 0x06), (WindowCovering, 0x05), (DoorLock, 0x00)],
-    ids=lambda v: v.__name__ if isinstance(v, type) else str(v),
-)
-async def test_main_command_with_arguments_is_a_struct_button(zigbee, monkeypatch, cluster, command_id):
-    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [cluster.cluster_id])
-    controller, _output, repository, _app = zigbee
-    discovery = await _pair(zigbee)
-    device = await _device(repository, discovery.id)
-    zbcommand = cluster.server_commands[command_id]
-    mapper = controller._mapper
-    param_id = str(mapper.command_parameter_uuid(discovery.id, 1, cluster.cluster_id, command_id))
-    names = {
-        str(mapper.command_field_uuid(discovery.id, 1, cluster.cluster_id, command_id, i)): field.name
-        for i, field in enumerate(zbcommand.schema.fields)
-    }
-    expected = MAIN_PARAMETER_BY_CLUSTER[cluster.cluster_id].default_arguments
-
-    assert str(device.main_parameter) == param_id
-    stored = await _param(repository, discovery.id, param_id)
-    main = ZBParameter.model_validate(stored.model_dump(mode="json"))  # the stored round trip
-    assert main.data_type is ParameterDataType.struct
-    assert main.can_be_main_parameter
-    # a single dict default_value is a one-value button keyed by sub-parameter id
-    assert isinstance(main.default_value, dict)
-    assert {names[key]: value for key, value in main.default_value.items()} == expected
-
-    cycle = main.main_cycle
-    assert cycle is not None and len(cycle) == 1
-    command_mock = cast(AsyncMock, zigpy.zcl.Cluster.command)
-    command_mock.reset_mock()
-    await controller.send_command(
-        DeviceCommand(device_id=device.id, parameter_id=UUID(param_id), value=cycle[0]), device, main
-    )
-    call = command_mock.await_args
-    assert call is not None and call.args == (command_id,) and call.kwargs == expected
-    zbcommand.schema(**call.kwargs)
 
 
 async def test_attribute_enum_valid_values_map_value_to_label(zigbee, monkeypatch):

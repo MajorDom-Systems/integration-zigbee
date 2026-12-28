@@ -37,6 +37,8 @@ PARAM_COMMAND_ID = "4142c1f6-8696-5acf-a547-e46daf222444"  # toggle command_1/6/
 PARAM_ATTRIBUTE_ID = "ca4b246f-9f31-52ec-9628-1a6dbac4a989"  # on_time attribute_1/6/16385 (Read|Write)
 MOCK_INPUT_CLUSTERS: list[int] = [6, 8]  # OnOff, LevelControl; tests may monkeypatch it
 MOCK_OUTPUT_CLUSTERS: list[int] = []  # client-side clusters; tests may monkeypatch it
+MOCK_MODEL: tuple[str, str] | None = None  # manufacturer and model, for a quirk; tests may monkeypatch it
+MOCK_DEVICE_TYPE: int = zigpy.profiles.zha.DeviceType.ON_OFF_LIGHT
 RADIO = Endpoint("zigbee", "ezsp", "/dev/null")  # pinned backend: no probing of /dev/null
 
 
@@ -66,11 +68,15 @@ def _make_mock_zb_device(app: zigpy.application.ControllerApplication) -> zigpy.
     ep = dev.add_endpoint(1)
     ep.status = zigpy.endpoint.Status.ZDO_INIT
     ep.profile_id = 260
-    ep.device_type = zigpy.profiles.zha.DeviceType.ON_OFF_LIGHT
+    ep.device_type = MOCK_DEVICE_TYPE
     for cluster_id in MOCK_INPUT_CLUSTERS:
         ep.add_input_cluster(cluster_id)
     for cluster_id in MOCK_OUTPUT_CLUSTERS:
         ep.add_output_cluster(cluster_id)
+    dev.status = zigpy.device.Status.ENDPOINTS_INIT
+    if MOCK_MODEL is not None:
+        dev.manufacturer, dev.model = MOCK_MODEL
+        app.devices[dev.ieee] = dev = app._resolve_device(dev)
     return dev
 
 
@@ -146,7 +152,7 @@ def zigpy_apps():
     """The in-memory zigpy stubs the controller starts, in order."""
     created: list[_MockZigpyApp] = []
 
-    async def _new(config, **_):
+    async def _new(config, *, device_resolver, **_):
         app = _MockZigpyApp({"database_path": None, "device": {"path": "/dev/null"}})
         app.state.node_info = app_state.NodeInfo(
             nwk=t.NWK(0x0000), ieee=NCP_IEEE, logical_type=zdo_t.LogicalType.Coordinator
@@ -155,6 +161,7 @@ def zigpy_apps():
             channel=15, pan_id=t.PanId(0x1234), extended_pan_id=t.ExtendedPanId.convert(EXTENDED_PAN_ID)
         )
         app.given_config = config
+        app.register_device_resolver(device_resolver)
         created.append(app)
         return app
 
@@ -162,6 +169,8 @@ def zigpy_apps():
         patch("bellows.zigbee.application.ControllerApplication.new", side_effect=_new),
         patch("zigpy.zcl.Cluster.read_attributes", new_callable=AsyncMock, return_value=({}, {})),
         patch("zigpy.zcl.Cluster.write_attributes", new_callable=AsyncMock, return_value=[{}, {}]),
+        patch("zigpy.zcl.Cluster.bind", new_callable=AsyncMock),
+        patch("zigpy.zcl.Cluster.configure_reporting_multiple", new_callable=AsyncMock),
         patch("zigpy.zcl.Cluster.command", new_callable=AsyncMock, return_value=None),
     ):
         yield created

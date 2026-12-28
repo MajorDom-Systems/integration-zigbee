@@ -38,6 +38,15 @@ which dedupes and emits the framework's connect/lose callbacks). On boot, device
 from the network are marked unavailable. The pairing always stays in the DB so a device
 comes back on rejoin.
 
+## Live values
+
+A device tells its changes only once it's asked to: every fetch, the one after pairing included, binds its clusters to
+the coordinator and sets up reporting (`_configure_reports`, at Home Assistant's intervals from `zigbee_spec_zha.py`),
+and enrolls IAS zones. Reports arrive as zigpy's `AttributeReportedEvent`, what a quirk makes of them as
+`AttributeUpdatedEvent`; `listener.py` forwards both. zha-quirks apply per device through zigpy's `device_resolver`.
+
+A state attribute that is set through commands (on/off, level, color, lift, lock) is one control: see `WRITE_COMMANDS`.
+
 ## Parameter identity
 
 Every parameter id is derived through the framework UUID helpers as

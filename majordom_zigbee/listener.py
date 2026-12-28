@@ -1,7 +1,8 @@
 from uuid import UUID
 
 from majordom_integration_sdk.schemas.event import DeviceParameterChange
-from zigpy.zcl import Cluster
+from zigpy.zcl import AttributeReportedEvent, AttributeUpdatedEvent, Cluster
+from zigpy.zcl.clusters.security import IasZone
 
 from .zigbee_spec import is_security_key
 
@@ -11,9 +12,21 @@ class ZBAttributeUpdatedListener:
         self._controller = controller
         self._physical_id = physical_id
         self._cluster = cluster
+        # The device's own reports, and what a quirk makes of them: zigpy's older `attribute_updated` listener call
+        # comes for the second only
+        self._unsubscribe = [
+            cluster.on_event(event_type.event_type, self.attribute_did_change)
+            for event_type in (AttributeReportedEvent, AttributeUpdatedEvent)
+        ]
+        cluster.add_listener(self)
 
-    def attribute_updated(self, attribute_id, value, time):
-        cluster = self._cluster
+    def remove(self):
+        for unsubscribe in self._unsubscribe:
+            unsubscribe()
+        self._cluster.remove_listener(self)
+
+    def attribute_did_change(self, change: AttributeReportedEvent | AttributeUpdatedEvent):
+        cluster, attribute_id = self._cluster, change.attribute_id
         if (attribute := cluster.attributes.get(attribute_id)) is not None and is_security_key(attribute):
             return
         endpoint_id = cluster.endpoint.endpoint_id
@@ -23,7 +36,16 @@ class ZBAttributeUpdatedListener:
         event = DeviceParameterChange(
             physical_id=self._physical_id,
             parameter_id=parameter_id,
-            value=self._controller._mapper.normalize_zigbee_value(value),
+            value=self._controller._mapper.attribute_value(cluster.cluster_id, attribute_id, change.value),
         )
 
         self._controller._create_task(self._controller.output.controller_did_receive_events(self._controller, [event]))
+
+    def cluster_command(self, _tsn, command_id, args):
+        """An IAS zone (motion, contact, leak, smoke) tells its alarms in a command, not in a report."""
+        if self._cluster.cluster_id != IasZone.cluster_id:
+            return
+        if command_id == IasZone.ClientCommandDefs.status_change_notification.id:
+            self._cluster.update_attribute(IasZone.AttributeDefs.zone_status.id, args[0])
+        elif command_id == IasZone.ClientCommandDefs.enroll.id:
+            self._controller._create_task(self._controller.enroll(self._cluster))

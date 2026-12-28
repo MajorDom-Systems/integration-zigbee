@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Collection, Coroutine
+from collections.abc import Collection, Coroutine, Mapping
 from enum import Enum
 from typing import Any, ClassVar, cast, override
 from uuid import UUID
@@ -47,6 +47,8 @@ from majordom_integration_sdk.schemas.parameter import (
     ParameterVisibility,
 )
 from pydantic import BaseModel, Field
+from zha.quirks import DEVICE_REGISTRY, QUIRK_REGISTRY_ENTRY_ATTR
+from zhaquirks import LocalDataCluster
 from zigpy.application import ControllerApplication
 from zigpy.config import (
     CONF_DATABASE,
@@ -60,8 +62,11 @@ from zigpy.config import (
 )
 from zigpy.device import Device as ZPDevice  # ZP - ZigPy
 from zigpy.exceptions import DeliveryError, ZigbeeException
+from zigpy.profiles import zha
 from zigpy.types import EUI64
-from zigpy.zcl.clusters.general import Identify
+from zigpy.zcl import ReportingConfig
+from zigpy.zcl.clusters.general import Identify, OnOff
+from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.foundation import Status as ZCLStatus
 from zigpy.zcl.foundation import ZCLAttributeAccess, ZCLAttributeDef, ZCLCommandDef
 
@@ -81,13 +86,25 @@ from .model import (
 )
 from .radio import ZIGPY_DIALECTS, application_class
 from .zigbee_spec import (
+    ATTRIBUTE_RANGES,
+    ATTRIBUTE_SCALE,
+    BITMAP_READINGS,
     EVERYDAY_COMMANDS,
     GREEN_POWER_CLUSTER,
     GREEN_POWER_ENDPOINT,
+    ILLUMINANCE,
     MAIN_PARAMETER_BY_CLUSTER,
+    MANUFACTURER_CLUSTERS,
     SYSTEM_CLUSTERS,
+    SYSTEM_COMMANDS,
+    USER_READINGS,
+    WRITE_COMMANDS,
+    ZONE_NAMES,
+    ZONE_STATUS,
+    ZONE_TYPE,
     MainParameterSpec,
     UxSpec,
+    WriteCommand,
     classify_attribute,
     get_min_step,
     get_unit,
@@ -95,6 +112,7 @@ from .zigbee_spec import (
     resolve_metadata_bounds,
     unit_from_zha,
 )
+from .zigbee_spec_zha import ZHA_REMOTES, ZHA_REPORTING
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +153,12 @@ _SETTING_ENTITY_TYPES = frozenset({"config", "diagnostic"})
 _SENSOR_PLATFORMS = frozenset({"sensor", "binary_sensor"})
 
 
+def _quirk_definition(zbdevice: ZPDevice) -> Any | None:
+    """What the device's v2 quirk (QuirkBuilder) declares, if it has one."""
+    entry = getattr(zbdevice, QUIRK_REGISTRY_ENTRY_ATTR, None)
+    return getattr(entry and entry.zha_device_factory, "quirk_definition", None)
+
+
 def quirk_ux_map(zbdevice: ZPDevice) -> dict[tuple[int, int, str], UxSpec]:
     """Per-attribute UX judgment carried by a v2 QuirkBuilder, keyed (endpoint_id, cluster_id,
     attribute_name). This is the runtime, device-specific tier of the classification ladder (above
@@ -143,7 +167,7 @@ def quirk_ux_map(zbdevice: ZPDevice) -> dict[tuple[int, int, str], UxSpec]:
     entity_type (standard/config/diagnostic) -> visibility; entity_platform -> role; unit/
     device_class -> ParameterUnit. Only metadata entries that target a single attribute are used.
     """
-    quirk_def = getattr(zbdevice, "_quirk_definition", None)
+    quirk_def = _quirk_definition(zbdevice)
     if quirk_def is None:
         return {}
     out: dict[tuple[int, int, str], UxSpec] = {}
@@ -231,6 +255,25 @@ def _server_clusters(endpoint: zigpy.endpoint.Endpoint) -> list[zigpy.zcl.Cluste
     if endpoint.endpoint_id == GREEN_POWER_ENDPOINT:
         return []
     return [cluster for cluster in endpoint.in_clusters.values() if cluster.cluster_id != GREEN_POWER_CLUSTER]
+
+
+def _state_clusters(endpoint: zigpy.endpoint.Endpoint) -> list[zigpy.zcl.Cluster]:
+    """The clusters whose state the Hub sees: the server ones, and a contact or motion sensor's client on/off cluster,
+    which holds what the sensor last told. Other output clusters' state lives on the remote."""
+    clusters = _server_clusters(endpoint)
+    on_off = endpoint.out_clusters.get(OnOff.cluster_id)
+    is_remote = (endpoint.profile_id, endpoint.device_type) in ZHA_REMOTES
+    if on_off is not None and OnOff.cluster_id not in endpoint.in_clusters and not is_remote:
+        clusters.append(on_off)
+    return clusters
+
+
+def _is_absent(cluster: zigpy.zcl.Cluster, attribute_id: int) -> bool:
+    """The device doesn't have the attribute. A quirk's own cluster calls everything unsupported that it has no value
+    for yet: its readings come with the device's first message."""
+    if isinstance(cluster, LocalDataCluster) and (cluster.cluster_id, attribute_id) in USER_READINGS:
+        return False
+    return cluster.is_attribute_unsupported(attribute_id)
 
 
 def _device_config(link: Endpoint) -> dict[str, Any]:
@@ -498,7 +541,9 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         # Start the zigpy application of the radio library the bound dialect names.
         application_cls = application_class(link.dialect)
         # Kept before it starts the radio: stop() then closes what a failed or cut short start opened
-        self._application = await application_cls.new(config=config, start_radio=False)
+        self._application = await application_cls.new(
+            config=config, start_radio=False, device_resolver=DEVICE_REGISTRY.resolve
+        )
         try:
             if self.platform.forgets_network(self):
                 await self._forget_network()
@@ -615,8 +660,8 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 await self._application.remove(self._mapper.convert_str_to_eui64(device.integration_data.ieee))
             except (TimeoutError, ZigbeeException) as e:
                 raise DeviceUnreachableError(f"Device {device.integration_data.ieee} did not answer: {e}") from e
-        for cluster, listener in self._subscriptions.pop(physical_id, []):
-            cluster.remove_listener(listener)
+        for _, listener in self._subscriptions.pop(physical_id, []):
+            listener.remove()
         self._connected_devices.pop(physical_id, None)
         self._availability.pop(physical_id, None)
         if physical_id not in self._majordom_discoveries:
@@ -658,10 +703,13 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             device.physical_id, zbdevice
         ):  # zigpy rebuilt its clusters (a re-interview, a quirk)
             await self._subscribe(device.physical_id, zbdevice)
+        # Beside the reads, as a battery device stays awake only shortly after it joined
+        self._create_task(self._configure_reports(zbdevice))
         log.debug(f"[FETCH] start device={device.physical_id}({zbdevice.model})")
         t0 = asyncio.get_event_loop().time()
         state = ZBDeviceState.model_validate({**device.model_dump(), "parameters": []})
         answered = await self._read_state(state, zbdevice, deadline=t0 + _FETCH_BUDGET)
+        await self._replace_unusable_main_parameter(device, state)
         duration = asyncio.get_event_loop().time() - t0
         if not answered:  # its parameters as the interview found them, whether it answers as it was
             log.debug(f"[FETCH] device={device.physical_id}({zbdevice.model}) did not answer")
@@ -681,14 +729,14 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         # v2 QuirkBuilder entity judgment for this device (empty for non-quirked devices).
         quirk_ux = quirk_ux_map(zbdevice)
         for endpoint in zbdevice.non_zdo_endpoints:
-            # Only server (input) clusters: output clusters are client-side, so their attributes
-            # live on the remote and fetch/send_command never reach them.
-            for cluster in _server_clusters(endpoint):
+            for cluster in _state_clusters(endpoint):
                 # Probe before mapping: a simple descriptor often lists clusters the firmware
                 # doesn't implement (e.g. Tuya relays with Metering/ElectricalMeasurement). The
                 # read marks unsupported attributes, so only what the device has gets exposed.
                 attr_values = None
-                if asleep or asyncio.get_running_loop().time() >= deadline:
+                if cluster.is_client:  # its state is the device's own report, there's nothing to ask
+                    attr_values = {}
+                elif asleep or asyncio.get_running_loop().time() >= deadline:
                     reason = "asleep" if asleep else "out of time"
                     log.debug(f"[FETCH] not read, {reason}: {_zb_path(endpoint=endpoint, cluster=cluster)}")
                 else:
@@ -703,19 +751,20 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                         deadline=deadline,
                     )
                     asleep = attr_values is None and is_end_device
-                answered = answered or attr_values is not None
+                answered = answered or (attr_values is not None and not cluster.is_client)
                 attr_values = attr_values or {}
                 if self._is_unimplemented(cluster):
                     log.debug(f"[FETCH] skipping unimplemented {_zb_path(endpoint=endpoint, cluster=cluster)}")
                     continue
                 for attribute_id, attribute in cluster.attributes.items():
-                    if cluster.is_attribute_unsupported(attribute_id) or is_security_key(attribute):
+                    if _is_absent(cluster, attribute_id) or is_security_key(attribute):
+                        continue
+                    if cluster.is_client and attribute_id != OnOff.AttributeDefs.on_off.id:
                         continue
 
+                    key = (cluster.cluster_id, attribute_id)
                     # unanswered: the last value zigpy cached
-                    value = self._mapper.normalize_zigbee_value(
-                        attr_values.get(attribute_id, cluster.get(attribute_id))
-                    )
+                    value = self._mapper.attribute_value(*key, attr_values.get(attribute_id, cluster.get(attribute_id)))
 
                     # Classification via the priority ladder (see the zigbee README): our hand
                     # overrides > v2 quirk metadata > harvested zha judgment > fallback heuristic
@@ -734,10 +783,12 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                         if spec.role is not None
                         else self._mapper.parse_zigbee_attribute_access(attribute.access)
                     )
+                    if cluster.is_client:
+                        role = ParameterRole.sensor
                     if source.startswith("fallback"):
                         log.warning(
                             "[FETCH] uncurated attribute "
-                            f"{_zb_path(cluster=cluster, attr_id=attribute_id, attr_only=True)} -> "
+                            f"{_zb_path(device, zbdevice, endpoint, cluster, attribute_id)} -> "
                             f"{visibility.value} ({source}); add to OUR_ATTRIBUTE_UX or refresh the zha harvest"
                         )
 
@@ -757,6 +808,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                         min_value = attribute.type.min_value
                     if hasattr(attribute.type, "max_value"):
                         max_value = attribute.type.max_value
+                    min_value, max_value = ATTRIBUTE_RANGES.get(key, (min_value, max_value))
 
                     # Metadata priority 1: the device's own limit attributes (runtime values) win
                     # over the wire-type default. cluster.get returns the cached sibling value.
@@ -771,6 +823,12 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                             "quirk or unsupported; using wire-type default"
                         )
 
+                    if key in BITMAP_READINGS:
+                        data_type, min_value, max_value = ParameterDataType.bool, None, None
+                    elif key in ATTRIBUTE_SCALE or key == ILLUMINANCE:
+                        data_type = ParameterDataType.decimal
+                        min_value, max_value = (self._mapper.attribute_value(*key, v) for v in (min_value, max_value))
+
                     if issubclass(attribute.type, Enum) and data_type != ParameterDataType.bool:
                         valid_values = {member.value: member.name for member in attribute.type}
 
@@ -779,7 +837,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                             id=self._mapper.attribute_parameter_uuid(
                                 device.physical_id, endpoint.endpoint_id, cluster.cluster_id, attribute_id
                             ),
-                            name=attribute.name,
+                            name=self._attribute_name(cluster, attribute, attr_values),
                             data_type=data_type,
                             visibility=visibility,
                             min_value=min_value,
@@ -797,13 +855,18 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                             value=value,
                         )
                     )
-                for command in cluster.commands:
+                for command in [] if cluster.is_client else cluster.commands:
                     fields: list[Parameter] = []
 
-                    # Command visibility: system-cluster commands hidden; everyday one-tap
+                    # Command visibility: a system or manufacturer cluster's commands and those a
+                    # control attribute sends (WRITE_COMMANDS) hidden; everyday one-tap
                     # actions -> user; every other command (schedule/credential/log
                     # management) -> setting.
-                    if cluster.cluster_id in SYSTEM_CLUSTERS:
+                    if (
+                        cluster.cluster_id in SYSTEM_CLUSTERS
+                        or cluster.cluster_id in MANUFACTURER_CLUSTERS
+                        or (cluster.cluster_id, command.id) in SYSTEM_COMMANDS
+                    ):
                         visibility = ParameterVisibility.system
                     elif (cluster.cluster_id, command.id) in EVERYDAY_COMMANDS:
                         visibility = ParameterVisibility.user
@@ -859,34 +922,9 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                         )
                     )
         device.parameters = parameters
-        main_parameter_id, main_spec = self._get_device_main_parameter(device.physical_id, zbdevice)
-        device.main_parameter = device.main_parameter or main_parameter_id  # the user's pick stays
-        if device.main_parameter == main_parameter_id and main_spec is not None:
-            # Attach the one-tap send info to the chosen main parameter; drop the main parameter
-            # if the target command/attribute wasn't actually exposed.
-            main_parameter = next((p for p in parameters if p.id == main_parameter_id), None)
-            if main_parameter is None:
-                device.main_parameter = None
-            elif main_spec.is_attribute and main_spec.cycle:
-                # Attribute main (e.g. fan_mode): a tap cycles through a value subset. Store it
-                # as the parameter's default_value — the generic, relay-readable cycle source
-                # (the relay derives the next value via Parameter.main_cycle). A spec with no
-                # explicit subset leaves the param to cycle its full valid_values, which the
-                # relay already derives, so there's nothing to set here.
-                main_parameter.default_value = set(main_spec.cycle)
-            elif main_spec.default_arguments is not None:
-                data = main_parameter.integration_data
-                data.default_arguments = main_spec.default_arguments
-                # The same arguments keyed by sub-parameter id (the SDK struct value) as a one-value
-                # button: a `struct` command then passes can_be_main_parameter and the relay sends
-                # them on a tap. default_arguments stays for devices stored before this.
-                endpoint = cast(zigpy.endpoint.Endpoint, zbdevice.endpoints[data.endpoint_id])
-                zbcommand = endpoint.in_clusters[data.cluster_id].server_commands[main_spec.target_id]
-                names = self._command_field_names(device.physical_id, data.endpoint_id, data.cluster_id, zbcommand)
-                ids = {name: field_id for field_id, name in names.items()}
-                main_parameter.default_value = {
-                    ids.get(name, name): value for name, value in main_spec.default_arguments.items()
-                }
+        main = self._get_main_parameter(parameters)
+        if device.main_parameter is None or not device.can_set_main_parameter(device.main_parameter):
+            device.main_parameter = main.id if main else None  # else the user's pick stays
         log.debug(
             f"[FETCH] mapped schema {_zb_path(device, zbdevice)}\n\t"
             + "\n\t".join(
@@ -899,6 +937,56 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             for endpoint in zbdevice.non_zdo_endpoints
             for cluster in _server_clusters(endpoint)
         )
+
+    async def _replace_unusable_main_parameter(self, device: ZBDevice, state: ZBDeviceState):
+        """The Hub keeps a paired device's main parameter as long as it exists, also once a newer mapping hides it
+        (OnOff.toggle), and a tap then does nothing. One that still works stays: it may be the user's choice."""
+        if None in (device.main_parameter, state.main_parameter) or state.can_set_main_parameter(device.main_parameter):
+            return
+        async with self.platform.device_repository(self) as device_repository:
+            stored = await device_repository.get(physical_id=device.physical_id, as_=ZBDevice)
+            if stored is not None:
+                stored.main_parameter = state.main_parameter
+                await device_repository.save(stored)
+
+    async def _configure_reports(self, zbdevice: ZPDevice):
+        """Has the device report its changes, at Home Assistant's intervals: a binding per cluster to the Hub, and
+        when to report. Without them most devices never do. The device keeps both."""
+        if zbdevice.skip_configuration or getattr(_quirk_definition(zbdevice), "skip_configuration", False):
+            # its quirk knows that it reports by itself, or can't be asked
+            return
+        for endpoint in zbdevice.non_zdo_endpoints:
+            for cluster in _server_clusters(endpoint):
+                reporting = {
+                    attribute: ReportingConfig(
+                        min_interval=config[0],
+                        max_interval=config[1],
+                        reportable_change=config[2],  # ty: ignore[invalid-argument-type]  # a float for float attributes
+                    )
+                    for attribute_id, attribute in cluster.attributes.items()
+                    if (config := ZHA_REPORTING.get((cluster.cluster_id, attribute_id)))
+                    and not cluster.is_attribute_unsupported(attribute_id)
+                }
+                if not reporting and cluster.cluster_id != IasZone.cluster_id:
+                    continue
+                try:
+                    await cluster.bind()
+                    if reporting:
+                        await cluster.configure_reporting_multiple(reporting)
+                    if cluster.cluster_id == IasZone.cluster_id:
+                        ieee = zbdevice.application.state.node_info.ieee
+                        await cluster.write_attributes({IasZone.AttributeDefs.cie_addr.id: ieee})
+                        await self.enroll(cluster)
+                except (ZigbeeException, TimeoutError) as e:  # asleep or gone: the next fetch tries again
+                    path = _zb_path(zbdevice=zbdevice, endpoint=endpoint, cluster=cluster, error=e)
+                    log.warning(f"[REPORTS] {zbdevice.ieee}({zbdevice.model}) not set up: {path}")
+                    return
+        log.debug(f"[REPORTS] {zbdevice.ieee}({zbdevice.model}) set up")
+
+    @staticmethod
+    async def enroll(cluster: zigpy.zcl.Cluster):
+        """Takes an IAS zone in: it tells its alarms to no one else."""
+        await cluster.enroll_response(enroll_response_code=IasZone.EnrollResponse.Success, zone_id=0)
 
     async def send_command(self, command: DeviceCommand, device: ZBDevice, parameter: ZBParameter):
         if not self._application:
@@ -919,17 +1007,21 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         if not (cluster := endpoint.in_clusters.get(parameter.integration_data.cluster_id)):
             raise InvalidCommandError(f"Cluster {parameter.integration_data.cluster_id} not found")
 
-        if parameter.integration_data.type is ZBParameterType.attribute:
+        attribute_id = parameter.integration_data.attribute_id
+        write = None
+        if attribute_id is not None:
             if parameter.role != ParameterRole.control:
                 raise InvalidCommandError(f"Parameter '{parameter.name}' is not a control parameter")
-            attr_id = parameter.integration_data.attribute_id
             # The relay pre-derives a main-tap's value (bool / cycle / button) before dispatch, so
             # an attribute write just sends it — the cycle logic lives in the relay, not here.
-            value = command.value
-            if value is None:
+            if command.value is None:
                 raise InvalidCommandError(f"No value to send for '{parameter.name}'")
+            write = WRITE_COMMANDS.get((cluster.cluster_id, attribute_id))
+
+        if attribute_id is not None and write is None:
+            value = self._mapper.attribute_wire_value(cluster.cluster_id, attribute_id, command.value)
             try:
-                result = await cluster.write_attributes({attr_id: value})
+                result = await cluster.write_attributes({attribute_id: value})
             except (DeliveryError, TimeoutError) as e:
                 raise DeviceUnreachableError(f"Device {device.integration_data.ieee} didn't answer: {e}") from e
             except (ValueError, TypeError) as e:
@@ -942,14 +1034,17 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                 zbdevice=zbdevice,
                 endpoint=endpoint,
             )
-            log.info(f"[CMD] write_attributes {_zb_path(device, zbdevice, endpoint, cluster, attr_id)}")
+            log.info(f"[CMD] write_attributes {_zb_path(device, zbdevice, endpoint, cluster, attribute_id)}")
         else:
-            zbcommand = cluster.commands_by_name.get(parameter.name)
-            if not zbcommand:
+            arguments: Any
+            if write is not None:
+                zbcommand, arguments = self._write_command(cluster, write, command.value)
+            elif not (zbcommand := cluster.commands_by_name.get(parameter.name)):
                 raise InvalidCommandError(f"Command {parameter.name} not found in cluster")
-            # A value-less send (e.g. tapping the main parameter) falls back to the arguments this
-            # command was set up with as a main parameter — see integration_data.default_arguments.
-            arguments = command.value if command.value is not None else parameter.integration_data.default_arguments
+            else:
+                # A value-less send (e.g. tapping the main parameter) falls back to the arguments this
+                # command was set up with as a main parameter — see integration_data.default_arguments.
+                arguments = command.value if command.value is not None else parameter.integration_data.default_arguments
             if isinstance(arguments, dict):
                 # A struct value is keyed by sub-parameter id (SDK), zigpy takes field names. Name
                 # keys (e.g. default_arguments) pass through as-is.
@@ -1160,7 +1255,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         return [
             attr_id
             for attr_id, attribute in cluster.attributes.items()
-            if not cluster.is_attribute_unsupported(attr_id) and not is_security_key(attribute)
+            if not _is_absent(cluster, attr_id) and not is_security_key(attribute)
         ]
 
     @classmethod
@@ -1248,19 +1343,17 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
     def _is_subscribed(self, physical_id: UUID, device: ZPDevice) -> bool:
         subscribed = {id(cluster) for cluster, _ in self._subscriptions.get(physical_id, [])}
         return subscribed == {
-            id(cluster) for endpoint in device.non_zdo_endpoints for cluster in _server_clusters(endpoint)
+            id(cluster) for endpoint in device.non_zdo_endpoints for cluster in _state_clusters(endpoint)
         }
 
     async def _subscribe(self, physical_id: UUID, device: ZPDevice):
         """Listens to the device's attribute reports, once: a rejoin keeps a plain device's clusters."""
-        for cluster, listener in self._subscriptions.pop(physical_id, []):
-            cluster.remove_listener(listener)
+        for _, listener in self._subscriptions.pop(physical_id, []):
+            listener.remove()
         subscriptions = self._subscriptions[physical_id] = []
         for endpoint in device.non_zdo_endpoints:
-            for cluster in _server_clusters(endpoint):
-                listener = ZBAttributeUpdatedListener(self, physical_id, cluster)
-                cluster.add_listener(listener)
-                subscriptions.append((cluster, listener))
+            for cluster in _state_clusters(endpoint):
+                subscriptions.append((cluster, ZBAttributeUpdatedListener(self, physical_id, cluster)))
 
     async def _disconnect_unpaired_discovery(self, discovery_id: UUID, ieee: EUI64):
         await asyncio.sleep(300)  # 5 minutes
@@ -1284,22 +1377,46 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
             for i, field in fields
         }
 
-    def _get_device_main_parameter(
-        self, physical_id: UUID, zbdevice: ZPDevice
-    ) -> tuple[UUID | None, MainParameterSpec | None]:
-        """Pick the parameter used for the device's one-tap action on the room view, in cluster
-        priority order (see MAIN_PARAMETER_BY_CLUSTER). Returns the parameter id and its spec
-        (command or attribute main), or (None, None) if the device has no sensible one-tap action."""
-        for endpoint in zbdevice.non_zdo_endpoints:
-            for cluster_id, spec in MAIN_PARAMETER_BY_CLUSTER.items():
-                if endpoint.in_clusters.get(cluster_id):
-                    if spec.is_attribute:
-                        param_id = self._mapper.attribute_parameter_uuid(
-                            physical_id, endpoint.endpoint_id, cluster_id, spec.target_id
-                        )
-                    else:
-                        param_id = self._mapper.command_parameter_uuid(
-                            physical_id, endpoint.endpoint_id, cluster_id, spec.target_id
-                        )
-                    return param_id, spec
-        return None, None
+    @staticmethod
+    def _attribute_name(
+        cluster: zigpy.zcl.Cluster, attribute: ZCLAttributeDef, attr_values: Mapping[int, object]
+    ) -> str:
+        """ZCL's, or what the sensor senses where ZCL's says only that it's a sensor."""
+        if (cluster.cluster_id, attribute.id) == ZONE_STATUS:
+            zone_type = attr_values.get(ZONE_TYPE, cluster.get(ZONE_TYPE))
+            return ZONE_NAMES.get(cast(int, zone_type), attribute.name)
+        endpoint = cluster.endpoint
+        if cluster.is_client and endpoint.profile_id == zha.PROFILE_ID:  # on: open (Home Assistant's Opening)
+            return attribute.name if endpoint.device_type == zha.DeviceType.OCCUPANCY_SENSOR else "door_open"
+        return attribute.name
+
+    @staticmethod
+    def _write_command(
+        cluster: zigpy.zcl.Cluster, write: WriteCommand, value: Any
+    ) -> tuple[ZCLCommandDef, dict[str, Any] | None]:
+        """The command, with its arguments, that sets a read-only state attribute to ``value``."""
+        if (command_id := write.by_value.get(value)) is not None:
+            return cluster.server_commands[command_id], None
+        if write.command_id is None:
+            raise InvalidCommandError(f"{cluster.name} state {value!r} cannot be set from MajorDom")
+        return cluster.server_commands[write.command_id], {**write.arguments, write.field: value}
+
+    @staticmethod
+    def _get_main_parameter(parameters: list[ParameterState[ZBParameterIntegrationData]]) -> ParameterState | None:
+        """The parameter for the device's one-tap action on the room view, in cluster priority order (see
+        MAIN_PARAMETER_BY_CLUSTER), its tap cycle set; None without a sensible one."""
+        for spec_cluster_id, spec in MAIN_PARAMETER_BY_CLUSTER.items():
+            candidate: MainParameterSpec | None = spec
+            while candidate is not None:
+                for parameter in parameters:
+                    data = parameter.integration_data
+                    target_id = data.command_id if candidate.is_command else data.attribute_id
+                    if (data.cluster_id, target_id) != (spec_cluster_id, candidate.target_id):
+                        continue
+                    if parameter.role is not ParameterRole.control:
+                        continue
+                    if candidate.cycle:
+                        parameter.default_value = set(candidate.cycle)
+                    return parameter
+                candidate = candidate.fallback
+        return None

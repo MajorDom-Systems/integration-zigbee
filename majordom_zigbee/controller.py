@@ -48,6 +48,7 @@ from majordom_integration_sdk.schemas.parameter import (
 )
 from pydantic import BaseModel, Field
 from zha.quirks import DEVICE_REGISTRY, QUIRK_REGISTRY_ENTRY_ATTR
+from zhaquirks import LocalDataCluster
 from zigpy.application import ControllerApplication
 from zigpy.config import (
     CONF_DATABASE,
@@ -65,7 +66,6 @@ from zigpy.profiles import zha
 from zigpy.types import EUI64
 from zigpy.zcl import ReportingConfig
 from zigpy.zcl.clusters.general import Identify, OnOff
-from zigpy.zcl.clusters.measurement import OccupancySensing
 from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.foundation import Status as ZCLStatus
 from zigpy.zcl.foundation import ZCLAttributeAccess, ZCLAttributeDef, ZCLCommandDef
@@ -97,6 +97,7 @@ from .zigbee_spec import (
     MANUFACTURER_CLUSTERS,
     SYSTEM_CLUSTERS,
     SYSTEM_COMMANDS,
+    USER_READINGS,
     WRITE_COMMANDS,
     ZONE_NAMES,
     ZONE_STATUS,
@@ -265,6 +266,14 @@ def _state_clusters(endpoint: zigpy.endpoint.Endpoint) -> list[zigpy.zcl.Cluster
     if on_off is not None and OnOff.cluster_id not in endpoint.in_clusters and not is_remote:
         clusters.append(on_off)
     return clusters
+
+
+def _is_absent(cluster: zigpy.zcl.Cluster, attribute_id: int) -> bool:
+    """The device doesn't have the attribute. A quirk's own cluster calls everything unsupported that it has no value
+    for yet: its readings come with the device's first message."""
+    if isinstance(cluster, LocalDataCluster) and (cluster.cluster_id, attribute_id) in USER_READINGS:
+        return False
+    return cluster.is_attribute_unsupported(attribute_id)
 
 
 def _device_config(link: Endpoint) -> dict[str, Any]:
@@ -748,7 +757,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                     log.debug(f"[FETCH] skipping unimplemented {_zb_path(endpoint=endpoint, cluster=cluster)}")
                     continue
                 for attribute_id, attribute in cluster.attributes.items():
-                    if cluster.is_attribute_unsupported(attribute_id) or is_security_key(attribute):
+                    if _is_absent(cluster, attribute_id) or is_security_key(attribute):
                         continue
                     if cluster.is_client and attribute_id != OnOff.AttributeDefs.on_off.id:
                         continue
@@ -769,8 +778,6 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
                         quirk_ux=quirk_ux.get((endpoint.endpoint_id, cluster.cluster_id, attribute.name)),
                     )
                     visibility = spec.visibility
-                    if key == ZONE_STATUS and OccupancySensing.cluster_id in endpoint.in_clusters:
-                        visibility = ParameterVisibility.system  # the same motion as occupancy
                     role = (
                         spec.role
                         if spec.role is not None
@@ -1248,7 +1255,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         return [
             attr_id
             for attr_id, attribute in cluster.attributes.items()
-            if not cluster.is_attribute_unsupported(attr_id) and not is_security_key(attribute)
+            if not _is_absent(cluster, attr_id) and not is_security_key(attribute)
         ]
 
     @classmethod

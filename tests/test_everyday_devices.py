@@ -18,6 +18,8 @@ from majordom_integration_sdk.schemas.parameter import (
     ParameterVisibility,
 )
 from test_controller import _pair
+from zhaquirks import LocalDataCluster
+from zhaquirks.xiaomi.aqara.motion_ac02 import LocalMotionCluster
 from zigpy.profiles import zha
 from zigpy.zcl.clusters.closures import DoorLock, WindowCovering
 from zigpy.zcl.clusters.general import LevelControl, OnOff
@@ -28,6 +30,8 @@ from zigpy.zcl.foundation import Direction, GeneralCommand, ZCLHeader
 from majordom_zigbee.mapper import ZigBeeMapper
 from majordom_zigbee.model import ZBDevice, ZBDeviceState, ZBParameter
 
+_read_attributes = zigpy.zcl.Cluster.read_attributes  # before the fixture mocks it
+
 _LAMP = [0, 3, 4, 5, 6, 8, 0x1000, 0xFC57]  # IKEA TRADFRI bulb
 
 
@@ -36,6 +40,8 @@ def _is(monkeypatch, *, inputs: list[int], outputs=(), device_type: int = 0x0101
     monkeypatch.setattr(conftest, "MOCK_OUTPUT_CLUSTERS", list(outputs))
     monkeypatch.setattr(conftest, "MOCK_DEVICE_TYPE", device_type)
     monkeypatch.setattr(conftest, "MOCK_MODEL", model)
+    # A quirk's own clusters answer by themselves: no value yet is "unsupported"
+    monkeypatch.setattr(LocalDataCluster, "read_attributes", _read_attributes, raising=False)
 
 
 async def _state(repository) -> ZBDeviceState:
@@ -151,13 +157,18 @@ async def test_a_motion_sensor_shows_motion_light_and_battery(zigbee, monkeypatc
     await _pair(zigbee)
     state = await _state(repository)
     shown = _shown(state)
-    assert set(shown) == {"occupancy", "measured_value", "battery_percentage_remaining"}
-    assert shown["occupancy"].data_type is ParameterDataType.bool
+    # motion ends 30 s after the last message, occupancy after 10 minutes, as in Home Assistant
+    assert set(shown) == {"motion", "occupancy", "measured_value", "battery_percentage_remaining"}
+    assert shown["motion"].data_type is shown["occupancy"].data_type is ParameterDataType.bool
+    monkeypatch.setattr(LocalMotionCluster, "reset_s", 0.05)
     output.events.clear()
     _receive(app, 0xFCC0, b"\x12\x01\x23" + (65536 + 40).to_bytes(4, "little"))
     reported = await _values_reported(output, state, count=4)
-    assert reported["occupancy"] is True
+    assert reported["occupancy"] is reported["motion"] is True
     assert reported["measured_value"] == 40
+    await wait_for(lambda: len(output.events) > 4)
+    motion = [e.value for e in output.events if e.parameter_id == shown["motion"].id]
+    assert motion == [True, False]
 
 
 async def test_an_ias_zone_is_enrolled_and_its_alarm_reaches_the_hub(zigbee, monkeypatch):

@@ -126,6 +126,7 @@ USER_READINGS: set[tuple[int, int]] = {
     (0x0402, 0x0000),  # TemperatureMeasurement.measured_value
     (0x0405, 0x0000),  # RelativeHumidity.measured_value
     (0x0400, 0x0000),  # IlluminanceMeasurement.measured_value
+    (0x0406, 0x0000),  # OccupancySensing.occupancy
     (0x0001, 0x0021),  # PowerConfiguration.battery_percentage_remaining
     (0x0500, 0x0002),  # IasZone.zone_status
     (0x0101, 0x0003),  # DoorLock.door_state

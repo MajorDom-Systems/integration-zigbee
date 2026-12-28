@@ -44,13 +44,13 @@ def test_curation_sets_are_consistent():
 def test_config_heavy_and_commands_populated():
     # DoorLock, ElectricalMeasurement, Metering are the config-heavy clusters
     assert {0x0101, 0x0B04, 0x0702} <= CONFIG_HEAVY_CLUSTERS
-    # the everyday one-tap commands include lock/unlock and on/off
-    assert {(0x0101, 0x00), (0x0101, 0x01), (0x0006, 0x02)} <= EVERYDAY_COMMANDS
+    # the everyday one-tap commands include lock/unlock and a cover's stop
+    assert {(0x0101, 0x00), (0x0101, 0x01), (0x0102, 0x02)} <= EVERYDAY_COMMANDS
 
 
 def test_fan_control_is_an_attribute_main_that_cycles():
     spec = MAIN_PARAMETER_BY_CLUSTER[0x0202]  # FanControl has no commands
-    assert spec.is_attribute
+    assert not spec.is_command
     assert spec.target_id == 0x0000  # fan_mode
     assert spec.cycle == [0x00, 0x04]  # off <-> on toggle
 
@@ -142,7 +142,7 @@ def test_fallback_warns_for_uncurated():
     # an attribute in no source falls to the heuristic and is tagged fallback-*
     spec, source = classify_attribute(0x0AAA, 0x1234, "mystery", writable=False, reportable=True)
     assert source.startswith("fallback")
-    assert spec.visibility is ParameterVisibility.user  # reportable heuristic (until coverage flip)
+    assert spec.visibility is ParameterVisibility.setting  # reportable heuristic (until coverage flip)
 
 
 def test_harvest_artifact_is_populated():

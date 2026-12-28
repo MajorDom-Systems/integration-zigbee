@@ -1,12 +1,15 @@
 import base64
 from collections.abc import Callable
 from enum import Enum, Flag
+from typing import Any
 from uuid import UUID
 
 import zigpy.types as t
 from majordom_integration_sdk.schemas.parameter import ParameterDataType, ParameterRole
 from zigpy.types import EUI64
 from zigpy.zcl.foundation import DataTypeId, ZCLAttributeAccess
+
+from .zigbee_spec import ATTRIBUTE_SCALE, BITMAP_READINGS, ILLUMINANCE
 
 
 class ZigBeeMapper:
@@ -55,6 +58,27 @@ class ZigBeeMapper:
         if isinstance(value, t.FixedList | t.List | t.LVList | t.Struct):
             return base64.b64encode(value.serialize()).decode()
         return str(value)
+
+    def attribute_value(self, cluster_id: int, attribute_id: int, raw: object) -> bool | int | float | str | None:
+        """An attribute's value in its parameter's unit, for a fetch and a report alike."""
+        value = self.normalize_zigbee_value(raw)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return value
+        key = (cluster_id, attribute_id)
+        if (bits := BITMAP_READINGS.get(key)) is not None:
+            return bool(int(value) & bits)
+        if key == ILLUMINANCE:  # 0 is too dark to measure
+            return round(10 ** ((value - 1) / 10000), 1) if value else 0
+        if (scale := ATTRIBUTE_SCALE.get(key)) is not None:
+            return round(value * scale, 4)
+        return value
+
+    def attribute_wire_value(self, cluster_id: int, attribute_id: int, value: Any) -> Any:
+        """The reverse of attribute_value, for a write."""
+        scale = ATTRIBUTE_SCALE.get((cluster_id, attribute_id))
+        if scale is None or isinstance(value, bool) or not isinstance(value, int | float):
+            return value
+        return round(value / scale)
 
     def attribute_parameter_uuid(self, physical_id: UUID, endpoint_id: int, cluster_id: int, attribute_id: int) -> UUID:
         return self._parameter_uuid(physical_id, f"attribute_{endpoint_id}/{cluster_id}/{attribute_id}")

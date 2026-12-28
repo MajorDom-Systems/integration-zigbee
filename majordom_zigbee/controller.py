@@ -705,7 +705,7 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         if physical_id not in self._majordom_discoveries:
             self._awaiting_zb_discoveries.pop(physical_id, None)
 
-    async def identify(self, device: ZBDevice):
+    async def identify(self, device: ZBDevice, seconds: int = 5):
         if not self._application:
             raise self._not_started()
 
@@ -716,11 +716,19 @@ class ZigBeeController(AbstractController[ZBDevice, ZBParameter, "ZigBeeControll
         if not zbdevice.is_initialized:
             raise DeviceNotFoundError(f"Device {ieee} is not initialized")
 
-        for endpoint in zbdevice.non_zdo_endpoints:
-            cluster = endpoint.in_clusters.get(Identify.cluster_id)
-            if not cluster:
-                continue
-            await cluster.identify(10)  # 10 - identification time
+        clusters = [
+            cluster
+            for endpoint in zbdevice.non_zdo_endpoints
+            if (cluster := endpoint.in_clusters.get(Identify.cluster_id))
+        ]
+        if not clusters:
+            raise InvalidCommandError(f"{device.name or 'This device'} can't identify itself")
+        try:
+            async with asyncio.timeout(_READ_TIMEOUT):  # zigpy would wait minutes for a sleeping device
+                for cluster in clusters:
+                    await cluster.identify(seconds)
+        except (DeliveryError, TimeoutError) as e:
+            raise DeviceUnreachableError(f"Device {device.integration_data.ieee} didn't answer: {e}") from e
 
     async def fetch(self, device: ZBDevice) -> ZBDeviceState | None:
         if not self._application:

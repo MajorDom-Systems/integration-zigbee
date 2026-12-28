@@ -53,7 +53,7 @@ from zigpy.config import (
 from zigpy.exceptions import DeliveryError
 from zigpy.profiles import zha, zll
 from zigpy.zcl.clusters.closures import WindowCovering
-from zigpy.zcl.clusters.general import Basic, Commissioning, GreenPowerProxy, LevelControl, OnOff
+from zigpy.zcl.clusters.general import Basic, Commissioning, GreenPowerProxy, Identify, LevelControl, OnOff
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
 from zigpy.zcl.clusters.hvac import Fan
 from zigpy.zcl.clusters.security import IasZone
@@ -388,6 +388,38 @@ async def test_a_command_to_a_node_the_network_does_not_know_is_not_found(zigbee
 async def test_a_command_without_a_value_for_an_attribute_is_invalid(zigbee):
     with pytest.raises(InvalidCommandError, match="No value"):
         await _send(zigbee, PARAM_ATTRIBUTE_ID)
+
+
+@pytest.mark.parametrize(("chosen", "seconds"), [({}, 5), ({"seconds": 20}, 20)])
+async def test_identify_tells_the_device_how_long(zigbee, monkeypatch, chosen, seconds):
+    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [Identify.cluster_id, OnOff.cluster_id])
+    controller, _output, repository, _app = zigbee
+    device = await _device(repository, (await _pair(zigbee)).id)
+    command = cast(AsyncMock, zigpy.zcl.Cluster.command)
+    command.reset_mock()
+
+    await controller.identify(device, **chosen)
+
+    assert [call.args for call in command.await_args_list] == [(0x00, seconds)]
+
+
+async def test_identify_of_a_device_that_cannot_says_so(zigbee):
+    controller, _output, repository, _app = zigbee
+    device = await _device(repository, (await _pair(zigbee)).id)  # no Identify cluster
+
+    with pytest.raises(InvalidCommandError, match="can't identify itself"):
+        await controller.identify(device)
+
+
+@pytest.mark.parametrize("error", [DeliveryError("no ack"), TimeoutError()])
+async def test_identify_of_an_unreachable_device(zigbee, monkeypatch, error):
+    monkeypatch.setattr(conftest, "MOCK_INPUT_CLUSTERS", [Identify.cluster_id])
+    controller, _output, repository, _app = zigbee
+    device = await _device(repository, (await _pair(zigbee)).id)
+    monkeypatch.setattr(zigpy.zcl.Cluster, "command", AsyncMock(side_effect=error))
+
+    with pytest.raises(DeviceUnreachableError):
+        await controller.identify(device)
 
 
 async def test_unpairs_a_device(zigbee):
